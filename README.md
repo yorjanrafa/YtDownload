@@ -1,38 +1,31 @@
-# YT🔴 Dowloader ⬇️
+# YtDownload Pro
 
-Programa para descargar y convertir contenido de YouTube
+Aplicación de escritorio en Python (`CustomTkinter` + `Pillow` + `yt-dlp`) para descargar video y audio de YouTube con aceleración multi-segmento, cola concurrente e historial persistente.
 
-![Captura](./image/image.png)
+## Características
 
-Este es un codigo con fines netamentes educativos y no pretendende violentar ni infringir el copyright de cualquier contenido en YouTube
+- **Descargas por segmentos paralelos (1 a 16 conexiones)**: Motor `SegmentedHttpFD` para descargas HTTP Range en paralelo (con reanudación exacta mediante `.seg.json`) y descarga concurrente de fragmentos HLS/DASH.
+- **Video, Audio, Playlists y Subtítulos**: Soporta `mp4`, `mkv`, `webm`, `mp3`, `m4a`, `flac`, `opus` y `wav`, con detección previa de resoluciones reales, tamaño estimado, miniatura y selección de videos en playlists.
+- **Gestor de cola concurrente**: Hasta 4 descargas simultáneas, barra de progreso global + barra visual por segmento, velocidad, ETA, pausar, reanudar, cancelar, reordenar prioridad y reintentar.
+- **Historial SQLite**: Búsqueda instantánea, filtros por tipo/error y acciones directas para abrir el archivo (`xdg-open`), mostrar en carpeta, copiar enlace, re-descargar o eliminar.
+- **Interfaz moderna**: Tema oscuro y claro, carpeta de descargas configurable (`Descargas/` dentro del proyecto por defecto) y diagnóstico de herramientas (`ffmpeg`, `ffprobe`, `node`, `yt-dlp`, `Pillow`).
 
-## Creador original
-[Autor](https://github.com/retro458/MP3-FLAC-AAC-Python-proyecto)
+## Requisitos e Instalación
 
-## Colaborador 
-[Yorjan Sandoval](https://github.com/yorjanrafa)
+Requiere Python 3.11+ (con `tkinter`), `ffmpeg` y `node` (opcional pero recomendado para formatos HD/4K de YouTube).
 
-## Requerimientos (pip freeze)
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
 
-- Brotli==1.1.0 
-- certifi==2024.8.30
-- charset-normalizer==3.4.0
-- customtkinter==5.2.2
-- darkdetect==0.8.0
-- engineering-notation==0.10.0
-- idna==3.10
-- mutagen==1.47.0
-- packaging==24.1
-- pycryptodomex==3.21.0
-- requests==2.32.3
-- tk==0.1.0
-- urllib3==2.2.3
-- websockets==13.1
-- yt-dlp==2024.10.7
+## Ejecución y Pruebas
 
-## Despliegue
-Ejecute el "main.py"
+```bash
+# Iniciar la aplicación
+.venv/bin/python main.py
 
-```python
-python main.py
- ```
+# Ejecutar la suite de pruebas
+.venv/bin/python -m pytest -v
+```

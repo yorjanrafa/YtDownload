@@ -1,0 +1,123 @@
+"""Tests for concurrent QueueManager lifecycle: concurrency, pause/resume, cancel, retry, priority, and history."""
+
+from pathlib import Path
+import threading
+import time
+
+from yt_dlp.utils import DownloadCancelled
+
+from app.engine.queue_manager import QueueManager
+from app.models import DownloadRequest, JobStatus, PlaylistItem
+from app.storage.database import Database
+from app.storage.history_repo import HistoryRepository
+from app.storage.queue_repo import QueueRepository
+
+
+def test_concurrency_limit_and_history_recording(tmp_path: Path):
+    db = Database(tmp_path / "qm.db")
+    hrepo = HistoryRepository(db)
+    qrepo = QueueRepository(db)
+
+    active_now = 0
+    max_seen = 0
+    lock = threading.Lock()
+
+    def fake_runner(job, ctrl, on_progress, on_postprocess):
+        nonlocal active_now, max_seen
+        with lock:
+            active_now += 1
+            max_seen = max(max_seen, active_now)
+        try:
+            on_progress({"status": "downloading", "downloaded_bytes": 500, "total_bytes": 1000, "speed": 5000})
+            time.sleep(0.08)
+            out = tmp_path / f"{job.id}.mp4"
+            out.write_bytes(b"video-data")
+            return str(out), 10, f"Title {job.id[:4]}"
+        finally:
+            with lock:
+                active_now -= 1
+
+    qm = QueueManager(hrepo, qrepo, max_concurrent=2, desktop_notifications=False, runner=fake_runner)
+    for i in range(5):
+        qm.enqueue(DownloadRequest(url=f"https://example.com/{i}", output_dir=str(tmp_path)))
+
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if all(j.status == JobStatus.COMPLETED for j in qm.list_jobs()):
+            break
+        time.sleep(0.02)
+
+    assert max_seen == 2
+    assert all(j.status == JobStatus.COMPLETED for j in qm.list_jobs())
+    assert len(hrepo.list_entries()) == 5
+    db.close()
+
+
+def test_pause_resume_cancel_and_retry(tmp_path: Path):
+    db = Database(tmp_path / "qm2.db")
+    hrepo = HistoryRepository(db)
+    qrepo = QueueRepository(db)
+
+    started = threading.Event()
+    fail_once = {"flag": True}
+
+    def fake_runner(job, ctrl, on_progress, on_postprocess):
+        started.set()
+        for step in range(1, 6):
+            if ctrl.abort_event.is_set():
+                raise DownloadCancelled("aborted")
+            on_progress({"status": "downloading", "downloaded_bytes": step * 100, "total_bytes": 500, "speed": 1000})
+            time.sleep(0.04)
+        if fail_once["flag"]:
+            fail_once["flag"] = False
+            raise RuntimeError("transient error")
+        out = tmp_path / "done.mp4"
+        out.write_bytes(b"ok")
+        return str(out), 2, "Done"
+
+    qm = QueueManager(hrepo, qrepo, max_concurrent=1, desktop_notifications=False, runner=fake_runner)
+    j1 = qm.enqueue(DownloadRequest(url="https://example.com/1", output_dir=str(tmp_path)))
+    assert started.wait(timeout=2)
+
+    # Pause running job -> wait for PAUSED
+    qm.pause_job(j1.id)
+    deadline = time.time() + 3
+    while time.time() < deadline and j1.status != JobStatus.PAUSED:
+        time.sleep(0.02)
+    assert j1.status == JobStatus.PAUSED
+
+    # Resume -> fails first time -> ERROR
+    qm.resume_job(j1.id)
+    deadline = time.time() + 3
+    while time.time() < deadline and j1.status != JobStatus.ERROR:
+        time.sleep(0.02)
+    assert j1.status == JobStatus.ERROR
+
+    # Retry -> succeeds -> COMPLETED
+    qm.retry_job(j1.id)
+    deadline = time.time() + 3
+    while time.time() < deadline and j1.status != JobStatus.COMPLETED:
+        time.sleep(0.02)
+    assert j1.status == JobStatus.COMPLETED
+
+    # Enqueue playlist batch and cancel while active
+    items = [PlaylistItem(video_id="a", url="https://example.com/a", title="A")]
+    j2 = qm.enqueue_playlist(items, DownloadRequest(url="https://example.com/pl", output_dir=str(tmp_path)))[0]
+    qm.cancel_job(j2.id)
+    deadline = time.time() + 3
+    while time.time() < deadline and j2.status != JobStatus.CANCELLED:
+        time.sleep(0.02)
+    assert j2.status == JobStatus.CANCELLED
+
+    # Verify pause_all + persistence across restart
+    j3 = qm.enqueue(DownloadRequest(url="https://example.com/3", output_dir=str(tmp_path)))
+    qm.pause_all()
+    deadline = time.time() + 3
+    while time.time() < deadline and j3.status != JobStatus.PAUSED:
+        time.sleep(0.02)
+    assert j3.status == JobStatus.PAUSED
+
+    qm2 = QueueManager(hrepo, qrepo, max_concurrent=1, desktop_notifications=False, runner=fake_runner)
+    restored = qm2.list_jobs()
+    assert len(restored) == 1 and restored[0].id == j3.id and restored[0].status == JobStatus.PAUSED
+    db.close()

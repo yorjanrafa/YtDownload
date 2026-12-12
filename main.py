@@ -1,30 +1,18 @@
-from ui import initApp
+"""Application entry point for YtDownload Pro."""
 
-# Importar módulos necesarios
-import sys  # Módulo para interactuar con el sistema
-import os   # Módulo para operaciones del sistema operativo
+from __future__ import annotations
 
-# Definición de funciones
-def main():
-    """
-    Función principal del programa.
-    Aquí es donde se ejecuta la lógica principal.
-    """
-    initApp()
+import sys
 
-    # Aquí puedes agregar más lógica
-    # Por ejemplo, leer argumentos de la línea de comandos
-    if len(sys.argv) > 1:
-        print(f"Argumentos recibidos: {sys.argv[1:]}")
-    else:
-        print("No se recibieron argumentos.")
+from app.ui.app_window import AppWindow
 
-def helper_function():
-    """
-    Función de ayuda que puede ser utilizada en el programa.
-    """
-    pass  # Implementa la lógica de la función aquí
 
-# Comprobación de si el script se está ejecutando directamente
+def main() -> None:
+    """Launch the desktop GUI, optionally preloading a URL passed on the command line."""
+    initial_url = sys.argv[1] if len(sys.argv) > 1 else None
+    app = AppWindow(initial_url=initial_url)
+    app.mainloop()
+
+
 if __name__ == "__main__":
-    main()  # Llamar a la función principal
+    main()
