@@ -3,12 +3,15 @@ import assert from 'node:assert/strict';
 
 import {
   classifyNetworkMedia,
+  deriveThumbnailUrl,
   detectPlatform,
   extractFilename,
+  extractYouTubeVideoId,
   formatBytes,
   getHostname,
   isDomainIgnored,
   isGenericMediaName,
+  sanitizeThumbnailUrl,
   shouldIgnoreSniffedUrl,
   shouldInterceptBrowserDownload,
 } from '../extension/shared/media-rules.js';
@@ -32,6 +35,10 @@ test('detectPlatform identifies YouTube, YouTube Music, SoundCloud, and Twitch',
 test('shouldIgnoreSniffedUrl suppresses googlevideo chunks, localhost, and .ts/.m4s fragments', () => {
   assert.equal(
     shouldIgnoreSniffedUrl('https://rr1---sn-abc.googlevideo.com/videoplayback?itag=140&range=0-1000', 'https://www.youtube.com/watch?v=1'),
+    true
+  );
+  assert.equal(
+    shouldIgnoreSniffedUrl('https://manifest.googlevideo.com/api/manifest/hls_playlist/id/abc/itag/623/playlist/index.m3u8', 'https://www.youtube.com/watch?v=1'),
     true
   );
   assert.equal(shouldIgnoreSniffedUrl('http://127.0.0.1:45871/api/health'), true);
@@ -123,4 +130,25 @@ test('isDomainIgnored and shouldInterceptBrowserDownload rules', () => {
     }),
     false
   );
+});
+
+test('thumbnail derivation and validation helpers', () => {
+  assert.equal(extractYouTubeVideoId('https://www.youtube.com/watch?v=jNQXAC9IVRw&t=10'), 'jNQXAC9IVRw');
+  assert.equal(extractYouTubeVideoId('https://youtu.be/jNQXAC9IVRw'), 'jNQXAC9IVRw');
+  assert.equal(extractYouTubeVideoId('https://music.youtube.com/shorts/jNQXAC9IVRw'), 'jNQXAC9IVRw');
+  assert.equal(
+    deriveThumbnailUrl('https://www.youtube.com/watch?v=jNQXAC9IVRw'),
+    'https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg'
+  );
+  assert.equal(sanitizeThumbnailUrl('https://cdn.example.com/thumb.jpg'), 'https://cdn.example.com/thumb.jpg');
+  assert.equal(sanitizeThumbnailUrl('data:image/jpeg;base64,/9j/4AAQ'), 'data:image/jpeg;base64,/9j/4AAQ');
+  assert.equal(sanitizeThumbnailUrl('javascript:alert(1)'), '');
+
+  const ytStream = classifyNetworkMedia({
+    url: 'https://stream.example.com/live/master.m3u8',
+    mimeType: 'application/vnd.apple.mpegurl',
+    tabUrl: 'https://www.youtube.com/watch?v=jNQXAC9IVRw',
+    tabTitle: 'Me at the zoo',
+  });
+  assert.equal(ytStream.thumbnailUrl, 'https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg');
 });

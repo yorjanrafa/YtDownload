@@ -21,7 +21,7 @@ from app.engine.queue_manager import QueueManager
 from app.models import AppSettings
 
 
-_MAX_BODY_BYTES = 64 * 1024
+_MAX_BODY_BYTES = 128 * 1024
 
 
 class LocalBridgeServer:

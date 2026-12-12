@@ -121,7 +121,9 @@ def test_cookies_scoped_into_cookiejar_without_deprecated_warning(tmp_path: Path
     )
     opts = build_ydl_opts(req)
     assert "Cookie" not in opts.get("http_headers", {})
+    assert "User-Agent" not in opts.get("http_headers", {})
     assert opts["http_headers"]["Referer"] == "https://www.youtube.com/watch?v=abc"
+    assert opts["format"].endswith("/b/bv*/ba")
 
     with SmartYoutubeDL(opts) as ydl:
         yt_cookies = {c.name: c.value for c in ydl.cookiejar.get_cookies_for_url("https://www.youtube.com/watch?v=abc")}

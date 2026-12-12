@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 import threading
@@ -11,12 +11,13 @@ from typing import Callable, Optional
 
 from yt_dlp.utils import DownloadCancelled
 
-from app.engine.extractor import download_thumbnail
+from app.engine.extractor import download_thumbnail, extract_video_thumbnail
 from app.engine.ytdlp_adapter import (
     SmartYoutubeDL,
     build_ydl_opts,
     download_direct_http,
     is_direct_bypass_eligible,
+    is_youtube_url,
     resolve_final_filepath,
 )
 from app.utils.formatting import is_generic_media_title, pick_preferred_resource_title, resolve_collision_path
@@ -159,8 +160,70 @@ class QueueManager:
             self.queue_repo.save_job(job)
 
         self._emit("added", job)
+        if not job.thumbnail_path and metadata and metadata.thumbnail_url:
+            safe_headers = {
+                k: v
+                for k, v in (request.http_headers or {}).items()
+                if k.lower() in {"referer", "user-agent"}
+            }
+            self._hydrate_thumbnail_async(
+                job.id,
+                metadata.thumbnail_url,
+                metadata.video_id or job.id,
+                safe_headers,
+            )
         self._schedule()
         return job
+
+    def _hydrate_thumbnail_async(
+        self,
+        job_id: str,
+        thumbnail_url: str,
+        cache_key: str,
+        headers: dict[str, str],
+    ) -> None:
+        def worker() -> None:
+            with self._lock:
+                if self._shutdown:
+                    return
+            thumb_path = download_thumbnail(thumbnail_url, cache_key, headers=headers)
+            if not thumb_path:
+                return
+            updated_job: Optional[DownloadJob] = None
+            with self._lock:
+                if self._shutdown:
+                    return
+                job = self._jobs.get(job_id)
+                if job is not None:
+                    if not job.thumbnail_path:
+                        job.thumbnail_path = thumb_path
+                        updated_job = job
+                        if job.status in {JobStatus.PENDING, JobStatus.PAUSED}:
+                            try:
+                                self.queue_repo.save_job(job)
+                            except Exception:
+                                pass
+                        if job.status.is_terminal:
+                            try:
+                                self._record_history_locked(job)
+                            except Exception:
+                                pass
+                else:
+                    try:
+                        entry = self.history_repo.get(job_id)
+                        if entry and not entry.thumbnail_path:
+                            entry.thumbnail_path = thumb_path
+                            self.history_repo.upsert(entry)
+                    except Exception:
+                        pass
+            if updated_job is not None:
+                self._emit("updated", updated_job)
+
+        threading.Thread(
+            target=worker,
+            daemon=True,
+            name=f"thumb-{job_id[:8]}",
+        ).start()
 
     def enqueue_playlist(
         self,
@@ -431,6 +494,16 @@ class QueueManager:
         try:
             final_path, file_size, resolved_title = self._runner(job, ctrl, on_progress, on_postprocess)
             with self._lock:
+                need_fallback_thumb = not bool(job.thumbnail_path)
+                thumb_key = job.video_id or job.id
+            fallback_thumb = (
+                extract_video_thumbnail(final_path, thumb_key)
+                if need_fallback_thumb and final_path
+                else None
+            )
+            with self._lock:
+                if fallback_thumb and not job.thumbnail_path:
+                    job.thumbnail_path = fallback_thumb
                 job.title = resolved_title or job.title
                 job.file_path = final_path
                 job.total_bytes = file_size or job.total_bytes
@@ -522,58 +595,99 @@ class QueueManager:
                 progress_hook=abort_wrapped_progress,
             )
 
-        opts = build_ydl_opts(
-            job.request,
-            progress_hook=abort_wrapped_progress,
-            postprocessor_hook=on_postprocess,
-        )
-        with SmartYoutubeDL(
-            opts,
-            abort_check=ctrl.abort_event.is_set,
-            keep_part_on_abort=lambda: ctrl.keep_part,
-        ) as ydl:
-            info = ydl.extract_info(job.request.url, download=False)
-            if not info:
-                raise RuntimeError("No se pudo obtener información del enlace.")
-            custom_title = pick_preferred_resource_title(
-                job.title,
-                stream_url=job.request.url,
-                referer_url=(job.request.http_headers or {}).get("Referer", ""),
+        has_cookie = any(k.lower() == "cookie" for k in (job.request.http_headers or {}))
+        is_yt = is_youtube_url(job.request.url)
+        cookieless_headers = {
+            k: v
+            for k, v in (job.request.http_headers or {}).items()
+            if k.lower() not in {"cookie", "user-agent"}
+        }
+        cookieless_req = replace(job.request, http_headers=cookieless_headers)
+
+        def _run_ydl(active_req: DownloadRequest) -> tuple[Optional[str], Optional[int], str]:
+            opts = build_ydl_opts(
+                active_req,
+                progress_hook=abort_wrapped_progress,
+                postprocessor_hook=on_postprocess,
             )
-            if not job.thumbnail_path and info.get("thumbnail"):
-                vid = str(info.get("id") or job.id)
-                job.thumbnail_path = download_thumbnail(info.get("thumbnail"), vid)
-                job.video_id = str(info.get("id") or job.video_id)
-                job.channel = info.get("uploader") or info.get("channel") or job.channel
-                job.duration_sec = info.get("duration") or job.duration_sec
-
-            if info.get("_type") == "playlist":
-                info = ydl.extract_info(job.request.url, download=True)
-            else:
-                ie_title = str(info.get("title") or "").strip()
-                extractor_key = str(info.get("extractor_key") or info.get("extractor") or "").lower()
-                if custom_title and (is_generic_media_title(ie_title) or extractor_key == "generic"):
-                    info["title"] = custom_title
-                    info.pop("_filename", None)
-                expected = resolve_final_filepath(ydl, info, job.request)
-                if expected and Path(expected).exists():
-                    resolved_target, should_dl = resolve_collision_path(
-                        expected,
-                        job.request.collision_policy,
+            with SmartYoutubeDL(
+                opts,
+                abort_check=ctrl.abort_event.is_set,
+                keep_part_on_abort=lambda: ctrl.keep_part,
+            ) as ydl:
+                info = ydl.extract_info(active_req.url, download=False)
+                if not info:
+                    raise RuntimeError("No se pudo obtener información del enlace.")
+                custom_title = pick_preferred_resource_title(
+                    job.title,
+                    stream_url=active_req.url,
+                    referer_url=(active_req.http_headers or {}).get("Referer", ""),
+                )
+                if not job.thumbnail_path and info.get("thumbnail"):
+                    vid = str(info.get("id") or job.id)
+                    job.thumbnail_path = download_thumbnail(
+                        info.get("thumbnail"),
+                        vid,
+                        headers=active_req.http_headers,
                     )
-                    if not should_dl:
-                        size = Path(expected).stat().st_size
-                        return expected, size, info.get("title") or job.title
-                    if job.request.collision_policy == "auto_rename" and str(resolved_target) != expected:
-                        ydl.params["outtmpl"]["default"] = str(resolved_target.with_suffix(".%(ext)s"))
-                ydl.process_ie_result(info, download=True)
+                    job.video_id = str(info.get("id") or job.video_id)
+                    job.channel = info.get("uploader") or info.get("channel") or job.channel
+                    job.duration_sec = info.get("duration") or job.duration_sec
+                    if job.thumbnail_path:
+                        on_progress({"status": "metadata"})
 
-            final_path = resolve_final_filepath(ydl, info, job.request)
-            size = os.path.getsize(final_path) if final_path and os.path.exists(final_path) else None
-            raw_info_title = str((info or {}).get("title") or "").strip()
-            if custom_title and is_generic_media_title(raw_info_title):
-                title = custom_title
-            else:
-                title = raw_info_title or custom_title or job.title
-            return final_path, size, title
+                if info.get("_type") == "playlist":
+                    info = ydl.extract_info(active_req.url, download=True)
+                else:
+                    ie_title = str(info.get("title") or "").strip()
+                    extractor_key = str(info.get("extractor_key") or info.get("extractor") or "").lower()
+                    if custom_title and (is_generic_media_title(ie_title) or extractor_key == "generic"):
+                        info["title"] = custom_title
+                        info.pop("_filename", None)
+                    expected = resolve_final_filepath(ydl, info, active_req)
+                    if expected and Path(expected).exists():
+                        resolved_target, should_dl = resolve_collision_path(
+                            expected,
+                            active_req.collision_policy,
+                        )
+                        if not should_dl:
+                            size = Path(expected).stat().st_size
+                            return expected, size, info.get("title") or job.title
+                        if active_req.collision_policy == "auto_rename" and str(resolved_target) != expected:
+                            ydl.params["outtmpl"]["default"] = str(resolved_target.with_suffix(".%(ext)s"))
+                    ydl.process_ie_result(info, download=True)
+
+                final_path = resolve_final_filepath(ydl, info, active_req)
+                size = os.path.getsize(final_path) if final_path and os.path.exists(final_path) else None
+                raw_info_title = str((info or {}).get("title") or "").strip()
+                if custom_title and is_generic_media_title(raw_info_title):
+                    title = custom_title
+                else:
+                    title = raw_info_title or custom_title or job.title
+                return final_path, size, title
+
+        # Public YouTube videos work reliably without browser cookies/UA; only attach cookies if gated.
+        if is_yt and has_cookie:
+            try:
+                return _run_ydl(cookieless_req)
+            except DownloadCancelled:
+                raise
+            except Exception as exc:
+                msg = str(exc).lower()
+                needs_auth = any(
+                    tok in msg
+                    for tok in ("sign in", "login", "age", "members", "private", "bot", "cookies")
+                )
+                if not needs_auth:
+                    raise
+                return _run_ydl(job.request)
+
+        try:
+            return _run_ydl(job.request)
+        except DownloadCancelled:
+            raise
+        except Exception:
+            if has_cookie and not is_yt:
+                return _run_ydl(cookieless_req)
+            raise
 

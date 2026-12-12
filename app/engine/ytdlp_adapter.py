@@ -129,9 +129,18 @@ def _extract_cookie_header(headers: Optional[dict]) -> tuple[dict[str, str], str
     return clean, "; ".join(cookie_parts)
 
 
+def is_youtube_url(url: str) -> bool:
+    """Return True if URL belongs to YouTube or YouTube Music."""
+    host = (urllib.parse.urlparse(url or "").hostname or "").lower().removeprefix("www.")
+    return host in {"youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
+
+
 def _apply_request_headers(opts: dict, request: DownloadRequest) -> dict[str, str]:
     """Populate clean HTTP headers on opts and move any Cookie header into _scoped_cookies."""
     clean_headers, cookie_header = _extract_cookie_header(request.http_headers)
+    if is_youtube_url(request.url):
+        # YouTube extractors select client-specific UAs (visionos/tv/web); browser Chrome UA hurts compatibility.
+        clean_headers.pop("User-Agent", None)
     if clean_headers:
         opts["http_headers"] = clean_headers
     if cookie_header:
@@ -337,11 +346,11 @@ def build_ydl_opts(
     elif fmt in VIDEO_FORMATS:
         h = _quality_filter(request.quality)
         if fmt == "mp4":
-            opts["format"] = f"bv*{h}[ext=mp4]+ba[ext=m4a]/bv*{h}+ba/b{h}[ext=mp4]/b{h}"
+            opts["format"] = f"bv*{h}[ext=mp4]+ba[ext=m4a]/bv*{h}+ba/b{h}[ext=mp4]/b{h}/bv*{h}/b/bv*/ba"
         elif fmt == "webm":
-            opts["format"] = f"bv*{h}[ext=webm]+ba[ext=webm]/bv*{h}+ba/b{h}[ext=webm]/b{h}"
+            opts["format"] = f"bv*{h}[ext=webm]+ba[ext=webm]/bv*{h}+ba/b{h}[ext=webm]/b{h}/bv*{h}/b/bv*/ba"
         else:
-            opts["format"] = f"bv*{h}+ba/b{h}"
+            opts["format"] = f"bv*{h}+ba/b{h}/bv*{h}/b/bv*/ba"
         opts["merge_output_format"] = fmt
     else:
         raise ValueError(f"Formato no soportado: {request.output_format}")

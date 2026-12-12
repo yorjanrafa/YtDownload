@@ -208,10 +208,22 @@ def test_stale_pid_cleanup_focus_and_cookie_not_persisted(tmp_path: Path):
         {
             "url": "https://hv-h.example.com/hls/240P_1000K_440831301.mp4/master.m3u8",
             "title": "master.m3u8",
+            "thumbnail_url": "https://cdn.example.com/poster.jpg",
             "referer": "https://example.com/watch/cool-tutorial-video",
             "is_direct_stream": True,
         },
         settings,
     )
     assert generic_meta is not None and generic_meta.title == "cool tutorial video"
+    assert generic_meta.thumbnail_url == "https://cdn.example.com/poster.jpg"
+
+    _, bad_thumb_meta = payload_to_download_request(
+        {
+            "url": "https://cdn.example.com/v.mp4",
+            "title": "Demo",
+            "thumbnail_url": "javascript:alert(1)",
+        },
+        settings,
+    )
+    assert bad_thumb_meta is not None and bad_thumb_meta.thumbnail_url is None
 

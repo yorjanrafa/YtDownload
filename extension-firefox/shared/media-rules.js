@@ -44,6 +44,46 @@ export function getHostname(url) {
   }
 }
 
+export function extractYouTubeVideoId(rawUrl = '') {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase().replace(/^www\./, '').replace(/^m\./, '');
+    if (host === 'youtu.be') {
+      const seg = u.pathname.split('/').filter(Boolean)[0] || '';
+      return /^[a-zA-Z0-9_-]{11}$/.test(seg) ? seg : '';
+    }
+    if (host === 'youtube.com' || host === 'music.youtube.com') {
+      const v = u.searchParams.get('v') || '';
+      if (/^[a-zA-Z0-9_-]{11}$/.test(v)) return v;
+      const parts = u.pathname.split('/').filter(Boolean);
+      if (parts.length >= 2 && ['shorts', 'live', 'embed'].includes(parts[0])) {
+        return /^[a-zA-Z0-9_-]{11}$/.test(parts[1]) ? parts[1] : '';
+      }
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+export function deriveThumbnailUrl(rawUrl = '') {
+  const ytId = extractYouTubeVideoId(rawUrl);
+  return ytId ? `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg` : '';
+}
+
+export function sanitizeThumbnailUrl(rawUrl = '') {
+  const text = String(rawUrl || '').trim();
+  if (!text) return '';
+  if (/^https?:\/\//i.test(text) && text.length <= 2048) {
+    return text;
+  }
+  if (/^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(text) && text.length <= 49152) {
+    return text;
+  }
+  return '';
+}
+
 export function isGenericMediaName(rawName = '') {
   const text = String(rawName || '').trim();
   if (!text) return true;
@@ -128,7 +168,12 @@ export function shouldIgnoreSniffedUrl(url, tabUrl = '') {
   if (!lower.startsWith('http://') && !lower.startsWith('https://')) return true;
   if (lower.startsWith('http://127.0.0.1') || lower.startsWith('http://localhost')) return true;
 
-  if (lower.includes('googlevideo.com/videoplayback')) return true;
+  if (
+    lower.includes('googlevideo.com/videoplayback') ||
+    lower.includes('manifest.googlevideo.com/')
+  ) {
+    return true;
+  }
   if (tabUrl && detectPlatform(tabUrl)?.name.startsWith('YouTube') && lower.includes('youtube.com/api/')) {
     return true;
   }
@@ -149,6 +194,7 @@ export function classifyNetworkMedia({
   contentDisposition = '',
   tabUrl = '',
   tabTitle = '',
+  thumbnailUrl = '',
 }) {
   if (shouldIgnoreSniffedUrl(url, tabUrl)) return null;
 
@@ -207,6 +253,7 @@ export function classifyNetworkMedia({
     mimeType: mime,
     sizeBytes: size,
     referer: tabUrl || '',
+    thumbnailUrl: sanitizeThumbnailUrl(thumbnailUrl) || deriveThumbnailUrl(tabUrl) || deriveThumbnailUrl(url),
     isDirectStream: true,
     detectedAt: Date.now(),
   };

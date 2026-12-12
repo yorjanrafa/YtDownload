@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 from app.config import (
@@ -44,6 +45,23 @@ def is_extension_origin(origin: Optional[str]) -> bool:
 
 def _clean_header_value(raw: object) -> str:
     return str(raw or "").replace("\r", "").replace("\n", "").strip()
+
+
+_DATA_THUMB_RE = re.compile(
+    r"^data:image/(?:jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$",
+    re.IGNORECASE,
+)
+
+
+def _clean_thumbnail_url(raw: object) -> Optional[str]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if is_valid_url(text) and len(text) <= 2048:
+        return text
+    if _DATA_THUMB_RE.match(text) and len(text) <= 64 * 1024:
+        return text
+    return None
 
 
 def payload_to_download_request(
@@ -113,14 +131,16 @@ def payload_to_download_request(
 
     title = str(payload.get("title") or "").strip()
     channel = str(payload.get("channel") or "").strip()
+    thumb_url = _clean_thumbnail_url(payload.get("thumbnail_url"))
     resolved_title = pick_preferred_resource_title(title, stream_url=url, referer_url=referer)
     meta: Optional[VideoMetadata] = None
-    if resolved_title or title or channel:
+    if resolved_title or title or channel or thumb_url:
         meta = VideoMetadata(
             video_id="",
             url=url,
             title=resolved_title or title or channel or url,
             channel=channel,
+            thumbnail_url=thumb_url,
         )
 
     return req, meta

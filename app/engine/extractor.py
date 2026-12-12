@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 from io import BytesIO
 from pathlib import Path
+import re
+import shutil
+import subprocess
 from typing import Optional
 import urllib.request
 
@@ -16,8 +20,28 @@ from app.models import PlaylistItem, VideoMetadata
 from app.utils.formatting import sanitize_filename
 
 
-def download_thumbnail(thumbnail_url: Optional[str], cache_key: str) -> Optional[str]:
-    """Download and cache a 16:9 thumbnail image locally as PNG via Pillow."""
+_DATA_IMAGE_RE = re.compile(
+    r"^data:image/(?:jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=\s]+)$",
+    re.IGNORECASE,
+)
+_VIDEO_FRAME_EXTENSIONS = frozenset({".mp4", ".mkv", ".webm", ".mov", ".m4v", ".flv", ".avi"})
+
+
+def _save_thumbnail_bytes(raw: bytes, dest: Path) -> Optional[str]:
+    if not raw:
+        return None
+    img = Image.open(BytesIO(raw)).convert("RGB")
+    img.thumbnail((480, 270), Image.Resampling.LANCZOS)
+    img.save(dest, format="PNG")
+    return str(dest)
+
+
+def download_thumbnail(
+    thumbnail_url: Optional[str],
+    cache_key: str,
+    headers: Optional[dict[str, str]] = None,
+) -> Optional[str]:
+    """Download/decode and cache a 16:9 thumbnail image locally as PNG via Pillow."""
     if not thumbnail_url:
         return None
     THUMBNAIL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -26,19 +50,76 @@ def download_thumbnail(thumbnail_url: Optional[str], cache_key: str) -> Optional
     if dest.is_file() and dest.stat().st_size > 0:
         return str(dest)
 
+    cleaned = thumbnail_url.strip()
     try:
-        req = urllib.request.Request(
-            thumbnail_url,
-            headers={"User-Agent": "Mozilla/5.0"},
-        )
+        data_match = _DATA_IMAGE_RE.match(cleaned)
+        if data_match:
+            raw = base64.b64decode(data_match.group(1), validate=False)
+            return _save_thumbnail_bytes(raw, dest)
+
+        req_headers = {"User-Agent": "Mozilla/5.0"}
+        for key, val in (headers or {}).items():
+            low = str(key).lower()
+            if low == "referer" and val:
+                req_headers["Referer"] = str(val)
+            elif low == "user-agent" and val:
+                req_headers["User-Agent"] = str(val)
+
+        req = urllib.request.Request(cleaned, headers=req_headers)
         with urllib.request.urlopen(req, timeout=8) as resp:
             raw = resp.read()
-        img = Image.open(BytesIO(raw)).convert("RGB")
-        img.thumbnail((480, 270), Image.Resampling.LANCZOS)
-        img.save(dest, format="PNG")
-        return str(dest)
+        return _save_thumbnail_bytes(raw, dest)
     except Exception:
         return None
+
+
+def extract_video_thumbnail(video_path: Optional[str], cache_key: str) -> Optional[str]:
+    """Extract a single frame from a local video file via ffmpeg when no web thumbnail exists."""
+    if not video_path:
+        return None
+    path = Path(video_path)
+    if path.suffix.lower() not in _VIDEO_FRAME_EXTENSIONS or not path.is_file():
+        return None
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+
+    THUMBNAIL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    safe_key = sanitize_filename(cache_key or "thumb")
+    dest = THUMBNAIL_CACHE_DIR / f"{safe_key}.png"
+    if dest.is_file() and dest.stat().st_size > 0:
+        return str(dest)
+
+    for seek in ("2", "0"):
+        try:
+            proc = subprocess.run(
+                [
+                    ffmpeg,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    seek,
+                    "-i",
+                    str(path),
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "png",
+                    "pipe:1",
+                ],
+                capture_output=True,
+                timeout=6,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                saved = _save_thumbnail_bytes(proc.stdout, dest)
+                if saved:
+                    return saved
+        except Exception:
+            continue
+    return None
 
 
 def _estimate_sizes_by_height(formats: list[dict]) -> tuple[list[int], dict[int, int]]:

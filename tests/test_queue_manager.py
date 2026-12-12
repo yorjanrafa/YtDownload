@@ -230,3 +230,130 @@ def test_generic_hls_preserves_custom_title_over_master_m3u8(tmp_path: Path, mon
     assert final_path == str(tmp_path / "Concierto En Vivo 2026.mp4")
     assert size == len(b"hls-video-data")
     assert Path(final_path).exists()
+
+
+def test_async_thumbnail_hydration_and_ffmpeg_fallback(tmp_path: Path, monkeypatch):
+    import base64
+    from io import BytesIO
+    import shutil
+    import subprocess
+    from PIL import Image
+    from app.engine import extractor as ex_mod
+    from app.models import VideoMetadata
+
+    thumb_dir = tmp_path / "thumbs"
+    monkeypatch.setattr(ex_mod, "THUMBNAIL_CACHE_DIR", thumb_dir)
+
+    # 1. Extension data:image/jpeg base64 thumbnail hydrates QueueCard asynchronously
+    buf = BytesIO()
+    Image.new("RGB", (64, 36), color=(16, 185, 129)).save(buf, format="JPEG")
+    data_uri = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+    db = Database(tmp_path / "thumb_q.db")
+    hrepo = HistoryRepository(db)
+    qrepo = QueueRepository(db)
+    updated_thumb = threading.Event()
+    completed_ev = threading.Event()
+    gate = threading.Event()
+
+    def slow_runner(job, ctrl, on_progress, on_postprocess):
+        gate.wait(timeout=2)
+        out = tmp_path / "sample.mp4"
+        out.write_bytes(b"fake")
+        return str(out), 4, "Video con Data URI"
+
+    qm = QueueManager(hrepo, qrepo, max_concurrent=1, desktop_notifications=False, runner=slow_runner)
+    qm.subscribe(lambda ev, j: (
+        updated_thumb.set() if (ev == "updated" and j and j.thumbnail_path) else None,
+        completed_ev.set() if ev == "completed" else None,
+    ))
+
+    meta = VideoMetadata(
+        video_id="",
+        url="https://example.com/video.mp4",
+        title="Video con Data URI",
+        thumbnail_url=data_uri,
+    )
+    job = qm.enqueue(DownloadRequest(url=meta.url, output_dir=str(tmp_path)), metadata=meta)
+    assert updated_thumb.wait(timeout=3)
+    assert job.thumbnail_path and Path(job.thumbnail_path).is_file()
+    gate.set()
+    assert completed_ev.wait(timeout=3)
+
+    # 2. Local ffmpeg fallback extracts 1 PNG frame when no web thumbnail arrived
+    ffmpeg = shutil.which("ffmpeg")
+    assert ffmpeg is not None
+    clip = tmp_path / "clip_fallback.mp4"
+    subprocess.run(
+        [ffmpeg, "-y", "-f", "lavfi", "-i", "color=c=blue:s=320x180:d=1", "-pix_fmt", "yuv420p", str(clip)],
+        check=True,
+        capture_output=True,
+    )
+
+    db2 = Database(tmp_path / "thumb_ff.db")
+    hrepo2 = HistoryRepository(db2)
+    qrepo2 = QueueRepository(db2)
+    done_ff = threading.Event()
+
+    qm2 = QueueManager(
+        hrepo2,
+        qrepo2,
+        max_concurrent=1,
+        desktop_notifications=False,
+        runner=lambda j, c, op, opp: (str(clip), clip.stat().st_size, "Clip Sin Meta"),
+    )
+    qm2.subscribe(lambda ev, _j: done_ff.set() if ev == "completed" else None)
+    j2 = qm2.enqueue(DownloadRequest(url="https://cdn.example.com/clip.mp4", output_dir=str(tmp_path)))
+    assert done_ff.wait(timeout=5)
+    assert j2.thumbnail_path and Path(j2.thumbnail_path).is_file()
+    entries = hrepo2.list_entries()
+    assert len(entries) == 1 and entries[0].thumbnail_path == j2.thumbnail_path
+
+    db.close()
+    db2.close()
+
+
+def test_youtube_tries_cookieless_first_then_retries_with_cookies_if_gated(tmp_path: Path, monkeypatch):
+    from app.engine import queue_manager as qm_mod
+    from app.models import DownloadJob
+
+    seen_scoped = []
+
+    class FakeYdl:
+        def __init__(self, opts, abort_check=None, keep_part_on_abort=None):
+            self.params = {"outtmpl": {"default": opts["outtmpl"]}}
+            seen_scoped.append(bool(opts.get("_scoped_cookies")))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            if not seen_scoped[-1]:
+                raise RuntimeError("Sign in to confirm your age")
+            return {"id": "vid", "title": "Private Clip", "ext": "mp4", "url": url}
+
+        def prepare_filename(self, info):
+            return str(tmp_path / f"{info['title']}.{info.get('ext', 'mp4')}")
+
+        def process_ie_result(self, info, download=True):
+            Path(self.prepare_filename(info)).write_bytes(b"ok")
+            return info
+
+    monkeypatch.setattr(qm_mod, "SmartYoutubeDL", FakeYdl)
+    job = DownloadJob(
+        request=DownloadRequest(
+            url="https://www.youtube.com/watch?v=q2NRzNiQHzw",
+            output_dir=str(tmp_path),
+            http_headers={"Cookie": "SID=abc", "User-Agent": "Chrome/131"},
+        ),
+        title="Tus reposts dan vergüenza",
+    )
+    ctrl = qm_mod._JobControl(abort_event=threading.Event())
+    fp, sz, title = QueueManager._default_run_job(job, ctrl, lambda _d: None, lambda _d: None)
+    assert seen_scoped == [False, True]
+    assert title == "Private Clip"
+    assert sz == 2
+    assert Path(fp).exists()

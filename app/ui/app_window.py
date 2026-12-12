@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import queue
 import shutil
 from typing import Callable, Optional
 
@@ -70,6 +71,8 @@ class AppWindow(ctk.CTk):
         self._active_tab = "download"
         self._quitting = False
         self._status_poll_id: Optional[str] = None
+        self._ui_poll_id: Optional[str] = None
+        self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
 
         self._build_sidebar()
         self._build_views()
@@ -88,6 +91,7 @@ class AppWindow(ctk.CTk):
         self.queue_manager.subscribe(self._on_queue_event)
         self._refresh_sidebar_stats()
         self._update_status_bar()
+        self._ui_poll_id = self.after(30, self._poll_ui_events)
         self._status_poll_id = self.after(1000, self._poll_status_bar)
         self.show_tab("download")
 
@@ -324,9 +328,25 @@ class AppWindow(ctk.CTk):
             if event in {"completed", "error"} and self._active_tab == "history":
                 self.history_view.refresh()
 
+        self._dispatch_ui(dispatch)
+
+    def _poll_ui_events(self) -> None:
+        if self._quitting:
+            return
         try:
-            if self.winfo_exists():
-                self.after(0, dispatch)
+            if not self.winfo_exists():
+                return
+            for _ in range(64):
+                try:
+                    fn = self._ui_queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    fn()
+                except Exception:
+                    pass
+            if not self._quitting and self.winfo_exists():
+                self._ui_poll_id = self.after(30, self._poll_ui_events)
         except Exception:
             pass
 
@@ -365,11 +385,9 @@ class AppWindow(ctk.CTk):
         self.after(50, self.queue_view.redraw_theme)
 
     def _dispatch_ui(self, fn: Callable[[], None]) -> None:
-        try:
-            if self.winfo_exists():
-                self.after(0, fn)
-        except Exception:
-            pass
+        if self._quitting:
+            return
+        self._ui_queue.put(fn)
 
     def _handle_external_load_url(self, url: str) -> None:
         def _load():
@@ -400,12 +418,14 @@ class AppWindow(ctk.CTk):
         if self._quitting:
             return
         self._quitting = True
-        if self._status_poll_id is not None:
-            try:
-                self.after_cancel(self._status_poll_id)
-            except Exception:
-                pass
-            self._status_poll_id = None
+        for attr in ("_ui_poll_id", "_status_poll_id"):
+            timer_id = getattr(self, attr, None)
+            if timer_id is not None:
+                try:
+                    self.after_cancel(timer_id)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
         try:
             self.tray.stop()
         except Exception:

@@ -14,6 +14,7 @@ const bridgeText = document.getElementById('bridge-text');
 const focusAppBtn = document.getElementById('focus-app-btn');
 const mediaListEl = document.getElementById('media-list');
 const emptyStateEl = document.getElementById('empty-state');
+const selectedThumbEl = document.getElementById('selected-thumb');
 const selectedBannerEl = document.getElementById('selected-label');
 const detectPageBtn = document.getElementById('detect-page-btn');
 const clearListBtn = document.getElementById('clear-list-btn');
@@ -81,12 +82,21 @@ function selectItem(item) {
   selectedItem = item;
   if (!item) {
     selectedBannerEl.textContent = 'Ningún medio seleccionado';
+    selectedThumbEl.hidden = true;
+    selectedThumbEl.removeAttribute('src');
     enqueueBtn.disabled = true;
     renderMediaList();
     return;
   }
 
   selectedBannerEl.textContent = item.title || item.url;
+  if (item.thumbnailUrl) {
+    selectedThumbEl.src = item.thumbnailUrl;
+    selectedThumbEl.hidden = false;
+  } else {
+    selectedThumbEl.hidden = true;
+    selectedThumbEl.removeAttribute('src');
+  }
   enqueueBtn.disabled = false;
 
   if (item.mediaType === 'audio') {
@@ -116,9 +126,27 @@ function renderMediaList() {
       btn.classList.add('selected');
     }
 
+    const visual = document.createElement('div');
+    visual.className = 'media-visual';
+
     const badge = document.createElement('span');
     badge.className = 'media-badge';
     badge.textContent = item.formatLabel || (item.mediaType === 'audio' ? 'AUDIO' : 'VIDEO');
+
+    if (item.thumbnailUrl) {
+      const thumbImg = document.createElement('img');
+      thumbImg.className = 'media-thumb';
+      thumbImg.alt = '';
+      thumbImg.loading = 'lazy';
+      thumbImg.src = item.thumbnailUrl;
+      badge.classList.add('overlay');
+      thumbImg.addEventListener('error', () => {
+        thumbImg.remove();
+        badge.classList.remove('overlay');
+      });
+      visual.appendChild(thumbImg);
+    }
+    visual.appendChild(badge);
 
     const info = document.createElement('div');
     info.className = 'media-info';
@@ -143,7 +171,7 @@ function renderMediaList() {
     arrow.setAttribute('aria-hidden', 'true');
     arrow.textContent = selectedItem?.id === item.id ? '✓' : '›';
 
-    btn.appendChild(badge);
+    btn.appendChild(visual);
     btn.appendChild(info);
     btn.appendChild(arrow);
     btn.addEventListener('click', () => selectItem(item));
@@ -234,6 +262,11 @@ async function loadActiveTabMedia() {
     selectItem(null);
   }
 }
+
+selectedThumbEl.addEventListener('error', () => {
+  selectedThumbEl.hidden = true;
+  selectedThumbEl.removeAttribute('src');
+});
 
 document.addEventListener('DOMContentLoaded', async () => {
   const prefs = await localGet({
@@ -329,6 +362,7 @@ formEl.addEventListener('submit', async (event) => {
       payload: {
         url: selectedItem.url,
         title: selectedItem.title || activeTab?.title || selectedItem.url,
+        thumbnail_url: selectedItem.thumbnailUrl || '',
         media_type: mediaType,
         output_format: formatSelect.value,
         quality: mediaType === 'video' ? qualitySelect.value : 'Mejor',

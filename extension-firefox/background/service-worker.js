@@ -16,10 +16,12 @@ import {
 } from '../shared/compat.js';
 import {
   classifyNetworkMedia,
+  deriveThumbnailUrl,
   detectPlatform,
   extractFilename,
   getUrlExtension,
   isGenericMediaName,
+  sanitizeThumbnailUrl,
   shouldInterceptBrowserDownload,
 } from '../shared/media-rules.js';
 
@@ -31,6 +33,17 @@ const CONTEXT_MENU_ID = 'ytdownload-pro-download';
 
 function tabKey(tabId) {
   return `tabMedia_${tabId}`;
+}
+
+function tabThumbKey(tabId) {
+  return `tabThumb_${tabId}`;
+}
+
+async function getTabThumb(tabId) {
+  if (!Number.isInteger(tabId) || tabId < 0) return '';
+  const key = tabThumbKey(tabId);
+  const res = await sessionGet({ [key]: '' });
+  return sanitizeThumbnailUrl(res[key] || '');
 }
 
 async function getTabItems(tabId) {
@@ -95,6 +108,29 @@ async function upgradeTabItemTitles(tabId, rawTitle) {
   }
 }
 
+async function backfillTabThumbnails(tabId, rawThumbUrl) {
+  const cleanThumb = sanitizeThumbnailUrl(rawThumbUrl);
+  if (!Number.isInteger(tabId) || tabId < 0 || !cleanThumb) return;
+  const existingThumb = await getTabThumb(tabId);
+  const shouldStoreThumb = !existingThumb || (!existingThumb.startsWith('https://') && cleanThumb.startsWith('https://'));
+  if (shouldStoreThumb) {
+    await sessionSet({ [tabThumbKey(tabId)]: cleanThumb });
+  }
+  const existing = await getTabItems(tabId);
+  if (existing.length === 0) return;
+  let changed = false;
+  const updated = existing.map((item) => {
+    if (!item.thumbnailUrl) {
+      changed = true;
+      return { ...item, thumbnailUrl: cleanThumb };
+    }
+    return item;
+  });
+  if (changed) {
+    await saveTabItems(tabId, updated);
+  }
+}
+
 function makePlatformItem(tab) {
   const platform = detectPlatform(tab.url);
   if (!platform) return null;
@@ -111,6 +147,7 @@ function makePlatformItem(tab) {
     mimeType: '',
     sizeBytes: null,
     referer: tab.url,
+    thumbnailUrl: deriveThumbnailUrl(tab.url),
     isDirectStream: false,
     detectedAt: Date.now(),
   };
@@ -313,9 +350,11 @@ ext.contextMenus.onClicked.addListener((info, tab) => {
         cleanTabTitle && (!urlTitle || isGenericMediaName(urlTitle))
           ? cleanTabTitle
           : (urlTitle || cleanTabTitle || targetUrl);
+      const cachedThumb = tab?.id >= 0 ? await getTabThumb(tab.id) : '';
       const res = await enqueueDownload({
         url: targetUrl,
         title: resolvedTitle,
+        thumbnail_url: cachedThumb || deriveThumbnailUrl(targetUrl) || '',
         media_type: info.mediaType === 'audio' ? 'audio' : (def.media_type || 'video'),
         output_format: info.mediaType === 'audio' ? 'mp3' : (def.output_format || 'mp4'),
         quality: def.quality || 'Mejor',
@@ -403,6 +442,7 @@ ext.webRequest.onHeadersReceived.addListener(
 
       const contentLenRaw = getHdr('content-length');
       const contentLength = contentLenRaw ? Number(contentLenRaw) : null;
+      const cachedThumb = await getTabThumb(details.tabId);
 
       const mediaItem = classifyNetworkMedia({
         url: details.url,
@@ -411,6 +451,7 @@ ext.webRequest.onHeadersReceived.addListener(
         contentDisposition: getHdr('content-disposition'),
         tabUrl,
         tabTitle,
+        thumbnailUrl: cachedThumb,
       });
 
       if (mediaItem) {
@@ -429,7 +470,7 @@ ext.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       const prev = await sessionGet({ [lastKey]: '' });
       if (prev[lastKey] !== changeInfo.url) {
         await sessionSet({ [lastKey]: changeInfo.url });
-        await sessionRemove(tabKey(tabId));
+        await sessionRemove([tabKey(tabId), tabThumbKey(tabId)]);
         await updateBadgeForTab(tabId, 0);
       }
     }
@@ -456,7 +497,7 @@ ext.tabs.onActivated.addListener(({ tabId }) => {
 });
 
 ext.tabs.onRemoved.addListener((tabId) => {
-  sessionRemove([tabKey(tabId), `tabLastUrl_${tabId}`]);
+  sessionRemove([tabKey(tabId), tabThumbKey(tabId), `tabLastUrl_${tabId}`]);
 });
 
 ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -480,6 +521,21 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({ ok: true, items });
           break;
         }
+        case 'PAGE_META_SIGNAL': {
+          const tabId = sender.tab?.id;
+          if (!Number.isInteger(tabId) || tabId < 0) {
+            sendResponse({ ok: false });
+            break;
+          }
+          if (message.title) {
+            await upgradeTabItemTitles(tabId, message.title);
+          }
+          if (message.thumbnailUrl) {
+            await backfillTabThumbnails(tabId, message.thumbnailUrl);
+          }
+          sendResponse({ ok: true });
+          break;
+        }
         case 'DOM_MEDIA_SIGNAL': {
           const tabId = sender.tab?.id;
           if (!Number.isInteger(tabId) || tabId < 0) {
@@ -489,13 +545,21 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if (sender.tab?.url) {
             await refreshPlatformItemForTab(sender.tab);
           }
+          if (message.title) {
+            await upgradeTabItemTitles(tabId, message.title);
+          }
+          if (message.thumbnailUrl) {
+            await backfillTabThumbnails(tabId, message.thumbnailUrl);
+          }
+          const cachedThumb = await getTabThumb(tabId);
           const src = message.src;
           if (src && !src.startsWith('blob:')) {
             const classified = classifyNetworkMedia({
               url: src,
               mimeType: message.mimeType || (message.kind === 'audio' ? 'audio/mpeg' : 'video/mp4'),
               tabUrl: sender.tab?.url || '',
-              tabTitle: sender.tab?.title || '',
+              tabTitle: sender.tab?.title || message.title || '',
+              thumbnailUrl: message.thumbnailUrl || cachedThumb,
             });
             if (classified) {
               await upsertTabItem(tabId, classified);
@@ -511,6 +575,7 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
             sendResponse({ ok: false, error: 'No se encontró una pestaña activa válida.' });
             break;
           }
+          const cachedThumb = await getTabThumb(tab.id);
           const pageItem = makePlatformItem(tab) || {
             id: `page:${tab.url}`,
             url: tab.url,
@@ -521,6 +586,7 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
             mimeType: '',
             sizeBytes: null,
             referer: tab.url,
+            thumbnailUrl: deriveThumbnailUrl(tab.url) || cachedThumb,
             isDirectStream: false,
             detectedAt: Date.now(),
           };
@@ -555,6 +621,12 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
             (!payload.title || payload.title === payload.url || isGenericMediaName(payload.title))
           ) {
             payload.title = tabTitle;
+          }
+          if (!sanitizeThumbnailUrl(payload.thumbnail_url)) {
+            const tabId = sender.tab?.id;
+            const cachedThumb = Number.isInteger(tabId) && tabId >= 0 ? await getTabThumb(tabId) : '';
+            const derived = cachedThumb || deriveThumbnailUrl(payload.referer || '') || deriveThumbnailUrl(payload.url || '');
+            if (derived) payload.thumbnail_url = derived;
           }
           const result = await enqueueDownload(payload);
           sendResponse(result);

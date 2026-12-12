@@ -220,6 +220,21 @@
         justify-content: space-between;
         gap: 8px;
       }
+      .panel-title-wrap {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        min-width: 0;
+        flex: 1;
+      }
+      .panel-thumb {
+        width: 40px;
+        height: 23px;
+        border-radius: 4px;
+        object-fit: cover;
+        flex-shrink: 0;
+        background: var(--bg-input);
+      }
       .panel-title {
         font-weight: 700;
         font-size: 12px;
@@ -337,7 +352,10 @@
     panelEl.className = 'panel';
     panelEl.innerHTML = `
       <div class="panel-hdr">
-        <div class="panel-title" id="ytdl-title">Video detectado</div>
+        <div class="panel-title-wrap">
+          <img class="panel-thumb" id="ytdl-thumb" alt="" hidden>
+          <div class="panel-title" id="ytdl-title">Video detectado</div>
+        </div>
         <button type="button" class="mute-btn" id="ytdl-mute" title="No mostrar en este sitio">Silenciar sitio</button>
       </div>
       <div class="row">
@@ -381,6 +399,11 @@
     const sendBtn = shadow.getElementById('ytdl-send');
     const muteBtn = shadow.getElementById('ytdl-mute');
     const statusEl = shadow.getElementById('ytdl-status');
+    const panelThumbEl = shadow.getElementById('ytdl-thumb');
+    panelThumbEl.addEventListener('error', () => {
+      panelThumbEl.hidden = true;
+      panelThumbEl.removeAttribute('src');
+    });
 
     for (const s of SEGMENTS) {
       const opt = document.createElement('option');
@@ -440,6 +463,14 @@
         }
         const primary = pickPrimaryItem();
         shadow.getElementById('ytdl-title').textContent = primary?.title || document.title || location.href;
+        const thumbSrc = resolveBestThumbnail(activeMediaEl?.el, primary);
+        if (thumbSrc) {
+          panelThumbEl.src = thumbSrc;
+          panelThumbEl.hidden = false;
+        } else {
+          panelThumbEl.hidden = true;
+          panelThumbEl.removeAttribute('src');
+        }
         typeSel.value = primary?.mediaType === 'audio' ? 'audio' : (defaults.media_type || 'video');
         syncFormatsAndQuality();
         segSel.value = String(SEGMENTS.includes(defaults.segments) ? defaults.segments : 4);
@@ -467,6 +498,7 @@
     sendBtn.addEventListener('click', async () => {
       const primary = pickPrimaryItem();
       const targetUrl = primary?.url || location.href;
+      const thumbSrc = resolveBestThumbnail(activeMediaEl?.el, primary);
       const isAudio = typeSel.value === 'audio';
       sendBtn.disabled = true;
       statusEl.className = 'status';
@@ -477,6 +509,7 @@
         payload: {
           url: targetUrl,
           title: primary?.title || document.title || targetUrl,
+          thumbnail_url: thumbSrc,
           media_type: typeSel.value,
           output_format: fmtSel.value,
           quality: isAudio ? 'Mejor' : qualSel.value,
@@ -544,6 +577,87 @@
     return '';
   }
 
+  function resolveAbsoluteHttpUrl(raw) {
+    const val = String(raw || '').trim();
+    if (!val || val.startsWith('blob:') || val.startsWith('data:')) return '';
+    try {
+      const resolved = new URL(val, location.href).href;
+      return /^https?:\/\//i.test(resolved) ? resolved : '';
+    } catch {
+      return '';
+    }
+  }
+
+  function deriveYouTubeThumb(rawUrl) {
+    try {
+      const u = new URL(rawUrl);
+      const host = u.hostname.toLowerCase().replace(/^www\./, '').replace(/^m\./, '');
+      if (host === 'youtu.be') {
+        const seg = u.pathname.split('/').filter(Boolean)[0] || '';
+        if (/^[a-zA-Z0-9_-]{11}$/.test(seg)) return `https://i.ytimg.com/vi/${seg}/hqdefault.jpg`;
+      } else if (host === 'youtube.com' || host === 'music.youtube.com') {
+        const v = u.searchParams.get('v') || '';
+        if (/^[a-zA-Z0-9_-]{11}$/.test(v)) return `https://i.ytimg.com/vi/${v}/hqdefault.jpg`;
+        const parts = u.pathname.split('/').filter(Boolean);
+        if (parts.length >= 2 && ['shorts', 'live', 'embed'].includes(parts[0]) && /^[a-zA-Z0-9_-]{11}$/.test(parts[1])) {
+          return `https://i.ytimg.com/vi/${parts[1]}/hqdefault.jpg`;
+        }
+      }
+    } catch {
+      return '';
+    }
+    return '';
+  }
+
+  function extractPageMetaThumbnail() {
+    const ytThumb = deriveYouTubeThumb(location.href);
+    if (ytThumb) return ytThumb;
+
+    const selectors = [
+      'meta[property="og:image:secure_url"]',
+      'meta[property="og:image"]',
+      'meta[name="twitter:image"]',
+      'meta[itemprop="thumbnailUrl"]',
+      'link[rel="image_src"]',
+    ];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      const raw = el?.getAttribute('content') || el?.getAttribute('href') || '';
+      const resolved = resolveAbsoluteHttpUrl(raw);
+      if (resolved) return resolved;
+    }
+    return '';
+  }
+
+  function captureVideoFrameThumbnail(videoEl) {
+    if (!videoEl || videoEl.tagName?.toLowerCase() !== 'video') return '';
+    if (videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) return '';
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = 160;
+      canvas.height = 90;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return '';
+      ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+      return dataUrl && dataUrl.length <= 45000 ? dataUrl : '';
+    } catch {
+      return '';
+    }
+  }
+
+  function resolveBestThumbnail(mediaEl, primaryItem = null) {
+    const yt = deriveYouTubeThumb(location.href);
+    if (yt) return yt;
+    const poster = resolveAbsoluteHttpUrl(mediaEl?.poster || '');
+    if (poster) return poster;
+    const primaryThumb = String(primaryItem?.thumbnailUrl || '').trim();
+    if (primaryThumb) return primaryThumb;
+    const metaThumb = extractPageMetaThumbnail();
+    if (metaThumb) return metaThumb;
+    return captureVideoFrameThumbnail(mediaEl);
+  }
+
   function pickPrimaryItem() {
     const pageTitle = getBestPageTitle();
     if (activeMediaEl?.el?.currentSrc && !activeMediaEl.el.currentSrc.startsWith('blob:')) {
@@ -553,21 +667,25 @@
         url: src,
         title: fallback,
         mediaType: activeMediaEl.kind,
+        thumbnailUrl: resolveBestThumbnail(activeMediaEl.el),
         isDirectStream: true,
         referer: location.href,
       };
     }
     if (detectedItems.length > 0) {
       const first = detectedItems[0];
-      if (pageTitle && isGenericName(first.title)) {
-        return { ...first, title: pageTitle };
-      }
-      return first;
+      const thumb = first.thumbnailUrl || resolveBestThumbnail(activeMediaEl?.el, first);
+      return {
+        ...first,
+        title: pageTitle && isGenericName(first.title) ? pageTitle : first.title,
+        thumbnailUrl: thumb,
+      };
     }
     return {
       url: location.href,
       title: pageTitle || document.title || location.href,
       mediaType: activeMediaEl?.kind || 'video',
+      thumbnailUrl: resolveBestThumbnail(activeMediaEl?.el),
       isDirectStream: false,
       referer: location.href,
     };
@@ -635,12 +753,28 @@
     if (!el) return;
     const kind = el.tagName.toLowerCase() === 'audio' ? 'audio' : 'video';
     const src = el.currentSrc || el.src || '';
-    sendRuntime({ type: 'DOM_MEDIA_SIGNAL', kind, src }).then((res) => {
+    const thumbnailUrl = resolveBestThumbnail(el);
+    sendRuntime({
+      type: 'DOM_MEDIA_SIGNAL',
+      kind,
+      src,
+      title: getBestPageTitle(),
+      thumbnailUrl,
+    }).then((res) => {
       if (res?.items) {
         detectedItems = res.items;
       }
       scheduleUpdate();
     });
+  }
+
+  function sendPageMetaSignal() {
+    if (!IS_TOP_FRAME) return;
+    const title = getBestPageTitle();
+    const thumbnailUrl = extractPageMetaThumbnail();
+    if (title || thumbnailUrl) {
+      sendRuntime({ type: 'PAGE_META_SIGNAL', title, thumbnailUrl });
+    }
   }
 
   function attachMediaListeners(root = document) {
@@ -669,6 +803,7 @@
     }
 
     attachMediaListeners(document);
+    sendPageMetaSignal();
     if (IS_TOP_FRAME) {
       const initial = await sendRuntime({ type: 'GET_TAB_MEDIA' });
       if (initial?.items) detectedItems = initial.items;
@@ -685,6 +820,7 @@
         panelOpen = false;
         panelEl?.classList.remove('open');
         detectedItems = [];
+        sendPageMetaSignal();
       }
       attachMediaListeners(document);
       scheduleUpdate();
