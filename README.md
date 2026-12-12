@@ -1,6 +1,6 @@
 # YtDownload Pro
 ESTE PROYECTO HA SIDO REALIZADO NETAMENTE CON FINES EDUCATIVOS, NO HACER USO DE FORMA INAPROPIADA, NI PRETENDEMOS LUCRAR O INFIRGIR NORMAS DE LAS PLATAFORMAS.
-Aplicación de escritorio en Python (`CustomTkinter` + `Pillow` + `yt-dlp`) para descargar video y audio de YouTube con aceleración multi-segmento, cola concurrente e historial persistente.
+Aplicación de escritorio en Python (`CustomTkinter` + `Pillow` + `yt-dlp`) para descargar video y audio de plataformas con aceleración multi-segmento, cola concurrente e historial persistente.
 
 ## Características
 
@@ -12,7 +12,7 @@ Aplicación de escritorio en Python (`CustomTkinter` + `Pillow` + `yt-dlp`) para
 
 ## Requisitos e Instalación
 
-Requiere Python 3.11+ (con `tkinter`), `ffmpeg` y `node` (opcional pero recomendado para formatos HD/4K de YouTube).
+Requiere Python 3.11+ (con `tkinter`), `ffmpeg` y `node` (opcional pero recomendado para formatos HD/4K ).
 
 ```bash
 python3 -m venv .venv
