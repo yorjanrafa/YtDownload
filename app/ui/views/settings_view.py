@@ -13,14 +13,17 @@ import customtkinter as ctk
 from app.bridge.installer import build_firefox_extension, install_native_hosts
 from app.config import (
     AUDIO_FORMATS,
+    AUDIO_QUALITIES,
+    COLLISION_POLICIES,
     MAX_CONCURRENT_OPTIONS,
     SEGMENT_COUNTS,
+    THUMBNAIL_CACHE_DIR,
     VIDEO_FORMATS,
     VIDEO_QUALITIES,
 )
 from app.models import AppSettings
 from app.ui import theme
-from app.utils.formatting import parse_speed_limit_kbps
+from app.utils.formatting import format_bytes, parse_speed_limit_kbps
 from app.utils.system import check_runtime_tools
 
 
@@ -108,6 +111,14 @@ class SettingsView(ctk.CTkScrollableFrame):
             values=list(VIDEO_QUALITIES),
             width=120,
             state="readonly",
+        ).pack(side="left", padx=(0, 10))
+        self.def_audio_qual_var = ctk.StringVar(value=self._settings.default_audio_quality)
+        ctk.CTkComboBox(
+            fmt_row,
+            variable=self.def_audio_qual_var,
+            values=list(AUDIO_QUALITIES),
+            width=120,
+            state="readonly",
         ).pack(side="left")
 
         # Segments & concurrency
@@ -142,9 +153,30 @@ class SettingsView(ctk.CTkScrollableFrame):
         self.speed_var = ctk.StringVar(value=str(self._settings.speed_limit_kbps))
         ctk.CTkEntry(card, textvariable=self.speed_var, width=120).grid(row=5, column=1, padx=8, pady=8, sticky="w")
 
+        # Collision policy
+        self._col_to_label = {
+            "auto_rename": "Renombrar",
+            "overwrite": "Sobrescribir",
+            "skip": "Omitir",
+        }
+        self._label_to_col = {v: k for k, v in self._col_to_label.items()}
+        ctk.CTkLabel(card, text="Si el archivo ya existe", font=theme.font_body(bold=True), text_color=theme.TEXT_PRIMARY).grid(
+            row=6, column=0, padx=14, pady=8, sticky="w"
+        )
+        self.collision_var = ctk.StringVar(
+            value=self._col_to_label.get(self._settings.collision_policy, "Renombrar")
+        )
+        ctk.CTkSegmentedButton(
+            card,
+            values=["Renombrar", "Sobrescribir", "Omitir"],
+            variable=self.collision_var,
+            selected_color=theme.ACCENT_PRIMARY,
+            selected_hover_color=theme.ACCENT_HOVER,
+        ).grid(row=6, column=1, columnspan=2, padx=(8, 14), pady=8, sticky="w")
+
         # Theme & booleans
         ctk.CTkLabel(card, text="Tema visual", font=theme.font_body(bold=True), text_color=theme.TEXT_PRIMARY).grid(
-            row=6, column=0, padx=14, pady=8, sticky="w"
+            row=7, column=0, padx=14, pady=8, sticky="w"
         )
         self.theme_var = ctk.StringVar(value="Oscuro" if self._settings.theme_mode == "dark" else "Claro")
         ctk.CTkSegmentedButton(
@@ -153,22 +185,28 @@ class SettingsView(ctk.CTkScrollableFrame):
             variable=self.theme_var,
             selected_color=theme.ACCENT_PRIMARY,
             selected_hover_color=theme.ACCENT_HOVER,
-        ).grid(row=6, column=1, padx=8, pady=8, sticky="w")
+        ).grid(row=7, column=1, padx=8, pady=8, sticky="w")
 
         toggles = ctk.CTkFrame(card, fg_color="transparent")
-        toggles.grid(row=7, column=0, columnspan=3, padx=14, pady=(6, 14), sticky="w")
+        toggles.grid(row=8, column=0, columnspan=3, padx=14, pady=(6, 14), sticky="w")
 
         self.thumb_var = ctk.BooleanVar(value=self._settings.embed_thumbnail)
-        ctk.CTkCheckBox(toggles, text="Embeber miniatura", variable=self.thumb_var, fg_color=theme.ACCENT_PRIMARY, hover_color=theme.ACCENT_HOVER).pack(side="left", padx=(0, 14))
+        ctk.CTkCheckBox(toggles, text="Embeber miniatura", variable=self.thumb_var, fg_color=theme.ACCENT_PRIMARY, hover_color=theme.ACCENT_HOVER).grid(row=0, column=0, padx=(0, 14), pady=(0, 8), sticky="w")
 
         self.meta_var = ctk.BooleanVar(value=self._settings.embed_metadata)
-        ctk.CTkCheckBox(toggles, text="Embeber metadatos", variable=self.meta_var, fg_color=theme.ACCENT_PRIMARY, hover_color=theme.ACCENT_HOVER).pack(side="left", padx=(0, 14))
+        ctk.CTkCheckBox(toggles, text="Embeber metadatos", variable=self.meta_var, fg_color=theme.ACCENT_PRIMARY, hover_color=theme.ACCENT_HOVER).grid(row=0, column=1, padx=(0, 14), pady=(0, 8), sticky="w")
 
         self.notif_var = ctk.BooleanVar(value=self._settings.desktop_notifications)
-        ctk.CTkCheckBox(toggles, text="Notificaciones de escritorio", variable=self.notif_var, fg_color=theme.ACCENT_PRIMARY, hover_color=theme.ACCENT_HOVER).pack(side="left")
+        ctk.CTkCheckBox(toggles, text="Notificaciones de escritorio", variable=self.notif_var, fg_color=theme.ACCENT_PRIMARY, hover_color=theme.ACCENT_HOVER).grid(row=0, column=2, pady=(0, 8), sticky="w")
+
+        self.tray_var = ctk.BooleanVar(value=self._settings.minimize_to_tray)
+        ctk.CTkCheckBox(toggles, text="Minimizar a la bandeja al cerrar", variable=self.tray_var, fg_color=theme.ACCENT_PRIMARY, hover_color=theme.ACCENT_HOVER).grid(row=1, column=0, padx=(0, 14), sticky="w")
+
+        self.sb_var = ctk.BooleanVar(value=self._settings.sponsorblock_remove)
+        ctk.CTkCheckBox(toggles, text="Omitir patrocinadores (SponsorBlock)", variable=self.sb_var, fg_color=theme.ACCENT_PRIMARY, hover_color=theme.ACCENT_HOVER).grid(row=1, column=1, columnspan=2, sticky="w")
 
         save_row = ctk.CTkFrame(card, fg_color="transparent")
-        save_row.grid(row=8, column=0, columnspan=3, padx=14, pady=(0, 14), sticky="ew")
+        save_row.grid(row=9, column=0, columnspan=3, padx=14, pady=(0, 14), sticky="ew")
         save_row.grid_columnconfigure(0, weight=1)
 
         self.saved_label = ctk.CTkLabel(save_row, text="", font=theme.font_small(bold=True), text_color=theme.ACCENT_PRIMARY)
@@ -243,7 +281,33 @@ class SettingsView(ctk.CTkScrollableFrame):
             justify="left",
             anchor="w",
         )
-        self.diag_label.grid(row=1, column=0, padx=14, pady=(0, 14), sticky="w")
+        self.diag_label.grid(row=1, column=0, padx=14, pady=(0, 10), sticky="w")
+
+        cache_row = ctk.CTkFrame(diag_card, fg_color="transparent")
+        cache_row.grid(row=2, column=0, padx=14, pady=(0, 14), sticky="ew")
+        cache_row.grid_columnconfigure(0, weight=1)
+
+        self.cache_label = ctk.CTkLabel(
+            cache_row,
+            text="",
+            font=theme.font_small(),
+            text_color=theme.TEXT_SECONDARY,
+            anchor="w",
+        )
+        self.cache_label.grid(row=0, column=0, sticky="w")
+
+        self.clear_cache_btn = ctk.CTkButton(
+            cache_row,
+            text="Limpiar caché de miniaturas",
+            width=190,
+            height=30,
+            fg_color=theme.BTN_SECONDARY,
+            hover_color=theme.BTN_SECONDARY_HOVER,
+            text_color=theme.TEXT_PRIMARY,
+            font=theme.font_small(bold=True),
+            command=self._clear_thumbnail_cache,
+        )
+        self.clear_cache_btn.grid(row=0, column=1, sticky="e")
 
     def _pick_dir(self) -> None:
         chosen = filedialog.askdirectory(initialdir=self.dir_var.get())
@@ -253,11 +317,15 @@ class SettingsView(ctk.CTkScrollableFrame):
     def _save(self) -> None:
         fmt = self.def_fmt_var.get()
         media_type = "audio" if fmt in AUDIO_FORMATS else "video"
+        collision_policy = self._label_to_col.get(self.collision_var.get(), "auto_rename")
+        if collision_policy not in COLLISION_POLICIES:
+            collision_policy = "auto_rename"
         new_settings = AppSettings(
             output_dir=self.dir_var.get().strip() or self._settings.output_dir,
             default_media_type=media_type,
             default_format=fmt,
             default_quality=self.def_qual_var.get(),
+            default_audio_quality=self.def_audio_qual_var.get(),
             default_segments=int(self.def_seg_var.get()),
             max_concurrent_downloads=int(self.def_conc_var.get()),
             filename_template=self.tpl_var.get().strip() or "%(title)s.%(ext)s",
@@ -266,6 +334,9 @@ class SettingsView(ctk.CTkScrollableFrame):
             embed_metadata=self.meta_var.get(),
             desktop_notifications=self.notif_var.get(),
             speed_limit_kbps=parse_speed_limit_kbps(self.speed_var.get()),
+            minimize_to_tray=self.tray_var.get(),
+            collision_policy=collision_policy,
+            sponsorblock_remove=self.sb_var.get(),
         )
         self._settings = new_settings
         self._on_save(new_settings)
@@ -287,6 +358,38 @@ class SettingsView(ctk.CTkScrollableFrame):
         else:
             lines.append(f"{'bridge':<10} [INACTIVO]  —")
         self.diag_label.configure(text="\n".join(lines))
+        count, total_bytes = self._thumbnail_cache_stats()
+        self.cache_label.configure(
+            text=f"Caché de miniaturas: {count} archivos ({format_bytes(total_bytes)})"
+        )
+
+    @staticmethod
+    def _thumbnail_cache_stats() -> tuple[int, int]:
+        count = 0
+        total = 0
+        if THUMBNAIL_CACHE_DIR.is_dir():
+            for path in THUMBNAIL_CACHE_DIR.iterdir():
+                if path.is_file():
+                    count += 1
+                    try:
+                        total += path.stat().st_size
+                    except OSError:
+                        pass
+        return count, total
+
+    def _clear_thumbnail_cache(self) -> None:
+        theme.clear_thumbnail_memory_cache()
+        removed = 0
+        if THUMBNAIL_CACHE_DIR.is_dir():
+            for path in THUMBNAIL_CACHE_DIR.iterdir():
+                if path.is_file():
+                    try:
+                        path.unlink()
+                        removed += 1
+                    except OSError:
+                        pass
+        self.refresh_diagnostics()
+        self.saved_label.configure(text=f"Caché de miniaturas limpiada ({removed} archivos).")
 
     def _install_browser_hosts(self) -> None:
         try:

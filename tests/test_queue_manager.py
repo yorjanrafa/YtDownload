@@ -121,3 +121,112 @@ def test_pause_resume_cancel_and_retry(tmp_path: Path):
     restored = qm2.list_jobs()
     assert len(restored) == 1 and restored[0].id == j3.id and restored[0].status == JobStatus.PAUSED
     db.close()
+
+
+def test_dual_stream_progress_is_monotonic(tmp_path: Path):
+    db = Database(tmp_path / "dual.db")
+    seen_progress = []
+
+    def dual_runner(job, ctrl, on_progress, on_postprocess):
+        # Video stream (vcodec set, acodec none)
+        for dl in (250, 500, 1000):
+            on_progress({
+                "status": "downloading",
+                "downloaded_bytes": dl,
+                "total_bytes": 1000,
+                "speed": 5000,
+                "info_dict": {"vcodec": "avc1", "acodec": "none"},
+            })
+        on_progress({"status": "finished", "info_dict": {"vcodec": "avc1", "acodec": "none"}})
+        # Audio stream (vcodec none, acodec set)
+        for dl in (100, 200):
+            on_progress({
+                "status": "downloading",
+                "downloaded_bytes": dl,
+                "total_bytes": 200,
+                "speed": 2000,
+                "info_dict": {"vcodec": "none", "acodec": "mp4a"},
+            })
+        on_postprocess({"status": "started"})
+        out = tmp_path / "merged.mp4"
+        out.write_bytes(b"merged")
+        return str(out), 6, "Dual Video"
+
+    qm = QueueManager(
+        HistoryRepository(db),
+        QueueRepository(db),
+        max_concurrent=1,
+        desktop_notifications=False,
+        runner=dual_runner,
+    )
+    completed_ev = threading.Event()
+
+    def on_ev(ev, j):
+        if j:
+            seen_progress.append(j.progress)
+        if ev == "completed":
+            completed_ev.set()
+
+    qm.subscribe(on_ev)
+    job = qm.enqueue(DownloadRequest(url="https://example.com/dual", output_dir=str(tmp_path)))
+
+    assert completed_ev.wait(timeout=3)
+    assert job.status == JobStatus.COMPLETED
+    assert len(seen_progress) >= 5
+    # Verify monotonic non-decreasing progress across Video -> Audio -> Merge -> Completed
+    assert all(b >= a for a, b in zip(seen_progress, seen_progress[1:]))
+    assert seen_progress[-1] == 1.0
+    db.close()
+
+
+def test_generic_hls_preserves_custom_title_over_master_m3u8(tmp_path: Path, monkeypatch):
+    from app.engine import queue_manager as qm_mod
+    from app.models import DownloadJob
+
+    class FakeYdl:
+        def __init__(self, opts, abort_check=None, keep_part_on_abort=None):
+            self.params = {"outtmpl": {"default": opts["outtmpl"]}}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            return {
+                "id": "master",
+                "title": "master",
+                "ext": "mp4",
+                "extractor_key": "generic",
+                "url": url,
+            }
+
+        def prepare_filename(self, info):
+            return str(tmp_path / f"{info['title']}.{info.get('ext', 'mp4')}")
+
+        def process_ie_result(self, info, download=True):
+            out = Path(self.prepare_filename(info))
+            out.write_bytes(b"hls-video-data")
+            return info
+
+    monkeypatch.setattr(qm_mod, "SmartYoutubeDL", FakeYdl)
+    job = DownloadJob(
+        request=DownloadRequest(
+            url="https://hv-h.example.com/hls/videos/440831301/master.m3u8",
+            output_dir=str(tmp_path),
+            is_direct_stream=True,
+        ),
+        title="Concierto En Vivo 2026",
+    )
+    ctrl = qm_mod._JobControl(abort_event=threading.Event())
+    final_path, size, final_title = QueueManager._default_run_job(
+        job,
+        ctrl,
+        lambda _d: None,
+        lambda _d: None,
+    )
+    assert final_title == "Concierto En Vivo 2026"
+    assert final_path == str(tmp_path / "Concierto En Vivo 2026.mp4")
+    assert size == len(b"hls-video-data")
+    assert Path(final_path).exists()

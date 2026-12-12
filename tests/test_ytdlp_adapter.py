@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from app.engine.ytdlp_adapter import (
+    SmartYoutubeDL,
     _googlevideo_candidates,
     build_js_runtimes,
     build_ydl_opts,
@@ -50,6 +51,20 @@ def test_build_audio_opts(tmp_path: Path):
     assert "EmbedThumbnail" in keys
     assert "FFmpegMetadata" in keys
 
+    req_orig = DownloadRequest(
+        url="https://www.youtube.com/watch?v=abc",
+        media_type="audio",
+        output_format="m4a",
+        audio_quality="Original",
+        output_dir=str(tmp_path),
+        sponsorblock_remove=True,
+    )
+    opts_orig = build_ydl_opts(req_orig)
+    keys_orig = [pp["key"] for pp in opts_orig["postprocessors"]]
+    assert "FFmpegExtractAudio" not in keys_orig
+    assert "SponsorBlock" in keys_orig
+    assert "ModifyChapters" in keys_orig
+
 
 def test_invalid_format_raises(tmp_path: Path):
     req = DownloadRequest(
@@ -92,4 +107,32 @@ def test_googlevideo_failover_candidates_and_resolution(monkeypatch):
 
     resolved = resolve_googlevideo_url(_FakeYdl(), url)
     assert resolved.startswith("https://rr1---sn-cvb7lnee.googlevideo.com/videoplayback")
+
+
+def test_cookies_scoped_into_cookiejar_without_deprecated_warning(tmp_path: Path, capsys):
+    req = DownloadRequest(
+        url="https://www.youtube.com/watch?v=abc",
+        output_dir=str(tmp_path),
+        http_headers={
+            "Referer": "https://www.youtube.com/watch?v=abc",
+            "User-Agent": "TestBrowser/1.0",
+            "Cookie": "SID=secret123; PREF=f6=40000000",
+        },
+    )
+    opts = build_ydl_opts(req)
+    assert "Cookie" not in opts.get("http_headers", {})
+    assert opts["http_headers"]["Referer"] == "https://www.youtube.com/watch?v=abc"
+
+    with SmartYoutubeDL(opts) as ydl:
+        yt_cookies = {c.name: c.value for c in ydl.cookiejar.get_cookies_for_url("https://www.youtube.com/watch?v=abc")}
+        music_cookies = {c.name: c.value for c in ydl.cookiejar.get_cookies_for_url("https://music.youtube.com/watch?v=abc")}
+        other_cookies = ydl.cookiejar.get_cookies_for_url("https://unrelated.example.com/")
+
+    captured = capsys.readouterr()
+    assert "Passing cookies as a header" not in captured.err
+    assert "Passing cookies as a header" not in captured.out
+    assert yt_cookies.get("SID") == "secret123"
+    assert yt_cookies.get("PREF") == "f6=40000000"
+    assert music_cookies.get("SID") == "secret123"
+    assert other_cookies == []
 

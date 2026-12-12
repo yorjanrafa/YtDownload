@@ -147,3 +147,36 @@ def test_segmented_cancel_cleans_up_temp_files(tmp_path: Path, range_server):
     assert not Path(f"{out_file}.part").exists()
     assert not Path(f"{out_file}.part.seg.json").exists()
 
+
+def test_segmented_mid_download_failover_and_direct_bypass(tmp_path: Path, range_server):
+    server, _, payload = range_server
+    good_url = f"http://127.0.0.1:{server.server_port}/movie.mp4"
+    bad_url = "http://127.0.0.1:1/movie.mp4"
+    out_file = tmp_path / "failover.mp4"
+
+    ydl = yt_dlp.YoutubeDL({"quiet": True, "segmented_connections": 4})
+    fd = SegmentedHttpFD(
+        ydl,
+        ydl.params,
+        failover_resolver=lambda failed, _hdrs: good_url if failed == bad_url else failed,
+    )
+    assert fd.real_download(str(out_file), {"url": bad_url}) is True
+    assert hashlib.sha256(out_file.read_bytes()).hexdigest() == hashlib.sha256(payload).hexdigest()
+
+    from app.engine.ytdlp_adapter import download_direct_http
+    from app.models import DownloadRequest
+
+    req = DownloadRequest(
+        url=good_url,
+        media_type="video",
+        output_format="mp4",
+        segments=4,
+        output_dir=str(tmp_path),
+        is_direct_stream=True,
+        collision_policy="auto_rename",
+    )
+    p1, s1, _ = download_direct_http(req, title_hint="clip")
+    p2, s2, _ = download_direct_http(req, title_hint="clip")
+    assert Path(p1).name == "clip.mp4" and s1 == len(payload)
+    assert Path(p2).name == "clip (1).mp4" and s2 == len(payload)
+

@@ -26,6 +26,7 @@ class HistoryCard(ctk.CTkFrame):
         on_copy_url: Callable[[HistoryEntry], None],
         on_redownload: Callable[[HistoryEntry], None],
         on_delete: Callable[[HistoryEntry], None],
+        on_show_error: Optional[Callable[[HistoryEntry], None]] = None,
     ) -> None:
         super().__init__(
             master,
@@ -105,6 +106,18 @@ class HistoryCard(ctk.CTkFrame):
                 hover_color=theme.BTN_SECONDARY_HOVER,
                 text_color=theme.TEXT_PRIMARY,
                 command=lambda: on_open_folder(entry),
+                **btn_cfg,
+            ).pack(side="left", padx=(0, 4))
+
+        if entry.status != "completed" and entry.error_message and on_show_error:
+            ctk.CTkButton(
+                actions,
+                text="Detalle",
+                width=68,
+                fg_color=theme.BTN_SECONDARY,
+                hover_color=theme.BTN_SECONDARY_HOVER,
+                text_color=theme.TEXT_PRIMARY,
+                command=lambda: on_show_error(entry),
                 **btn_cfg,
             ).pack(side="left", padx=(0, 4))
 

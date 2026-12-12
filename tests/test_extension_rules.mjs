@@ -6,7 +6,11 @@ import {
   detectPlatform,
   extractFilename,
   formatBytes,
+  getHostname,
+  isDomainIgnored,
+  isGenericMediaName,
   shouldIgnoreSniffedUrl,
+  shouldInterceptBrowserDownload,
 } from '../extension/shared/media-rules.js';
 
 test('detectPlatform identifies YouTube, YouTube Music, SoundCloud, and Twitch', () => {
@@ -71,10 +75,52 @@ test('classifyNetworkMedia detects mp4, mp3, HLS, and DASH streams while filteri
   });
   assert.equal(mp3.mediaType, 'audio');
   assert.equal(mp3.title, 'Podcast Ep 12.mp3');
+
+  const hlsMaster = classifyNetworkMedia({
+    url: 'https://hv-h.examplecdn.com/hls/videos/202310/08/440831301/240P_1000K_440831301.mp4/master.m3u8?h=abc',
+    mimeType: 'application/vnd.apple.mpegurl',
+    tabUrl: 'https://example.com/watch/cool-video',
+    tabTitle: 'Mi Video Favorito - Sitio',
+  });
+  assert.equal(hlsMaster.title, 'Mi Video Favorito - Sitio');
+  assert.equal(isGenericMediaName('master.m3u8'), true);
+  assert.equal(isGenericMediaName('240P_1000K_440831301.mp4'), true);
+  assert.equal(isGenericMediaName('Mi Video Favorito.mp4'), false);
 });
 
 test('extractFilename and formatBytes helpers', () => {
   assert.equal(extractFilename('https://a.com/path/song%20demo.flac'), 'song demo.flac');
   assert.equal(formatBytes(1024 * 1024 * 25), '25 MB');
   assert.equal(formatBytes(0), '');
+});
+
+test('isDomainIgnored and shouldInterceptBrowserDownload rules', () => {
+  assert.equal(getHostname('https://M.YouTube.com/watch?v=1'), 'm.youtube.com');
+  assert.equal(isDomainIgnored('m.youtube.com', ['youtube.com']), true);
+  assert.equal(isDomainIgnored('vimeo.com', ['youtube.com']), false);
+
+  assert.equal(
+    shouldInterceptBrowserDownload({
+      url: 'https://cdn.example.com/archive.zip',
+      filename: 'archive.zip',
+      fileSize: 10 * 1024 * 1024,
+    }),
+    true
+  );
+  assert.equal(
+    shouldInterceptBrowserDownload({
+      url: 'https://cdn.example.com/doc.pdf',
+      filename: 'doc.pdf',
+      fileSize: 2 * 1024 * 1024,
+    }),
+    false
+  );
+  assert.equal(
+    shouldInterceptBrowserDownload({
+      url: 'https://cdn.example.com/tiny.mp4',
+      filename: 'tiny.mp4',
+      fileSize: 100 * 1024,
+    }),
+    false
+  );
 });

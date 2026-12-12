@@ -18,6 +18,9 @@
         <span class="dot" aria-hidden="true"></span>
         <span id="bridge-text">Conectando...</span>
       </span>
+      <button type="button" id="focus-app-btn" class="btn-ghost" title="Abrir o traer la ventana de YtDownload Pro al frente">
+        Abrir app
+      </button>
     </div>
   </header>
 
@@ -65,7 +68,7 @@
             <label for="format-select">Formato</label>
             <select id="format-select" name="outputFormat"></select>
           </div>
-          <div class="field">
+          <div class="field" id="video-quality-field">
             <label for="quality-select">Calidad</label>
             <select id="quality-select" name="quality">
               <option value="Mejor">Mejor</option>
@@ -75,6 +78,16 @@
               <option value="720p">720p</option>
               <option value="480p">480p</option>
               <option value="360p">360p</option>
+            </select>
+          </div>
+          <div class="field" id="audio-quality-field" hidden>
+            <label for="audio-quality-select">Audio</label>
+            <select id="audio-quality-select" name="audioQuality">
+              <option value="Original">Original</option>
+              <option value="320">320 kbps</option>
+              <option value="256">256 kbps</option>
+              <option value="192" selected>192 kbps</option>
+              <option value="128">128 kbps</option>
             </select>
           </div>
           <div class="field">
@@ -89,10 +102,27 @@
           </div>
         </div>
 
-        <div class="pref-row">
-          <input type="checkbox" id="floating-toggle" name="floatingToggle">
-          <label for="floating-toggle">Mostrar botón flotante sobre reproductores</label>
-        </div>
+        <details class="prefs-details">
+          <summary>Preferencias de extensión y privacidad</summary>
+          <div class="prefs-body">
+            <div class="pref-row">
+              <input type="checkbox" id="floating-toggle" name="floatingToggle">
+              <label for="floating-toggle">Mostrar botón flotante sobre reproductores</label>
+            </div>
+            <div class="pref-row">
+              <input type="checkbox" id="cookies-toggle" name="cookiesToggle">
+              <label for="cookies-toggle">Enviar cookies de sesión (para contenido privado)</label>
+            </div>
+            <div class="pref-row">
+              <input type="checkbox" id="intercept-toggle" name="interceptToggle">
+              <label for="intercept-toggle">Acelerar descargas directas del navegador</label>
+            </div>
+            <div id="muted-domains-wrap" class="muted-wrap" hidden>
+              <span class="muted-title">Sitios silenciados:</span>
+              <div id="muted-domains-list" class="muted-list"></div>
+            </div>
+          </div>
+        </details>
 
         <button type="submit" id="enqueue-btn" class="btn-primary">
           Enviar a YtDownload Pro

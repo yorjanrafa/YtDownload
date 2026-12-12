@@ -38,10 +38,12 @@ class SegmentedHttpFD(FileDownloader):
         params,
         abort_check: Optional[Callable[[], bool]] = None,
         keep_part_on_abort: Optional[Callable[[], bool]] = None,
+        failover_resolver: Optional[Callable[[str, dict], str]] = None,
     ) -> None:
         super().__init__(ydl, params)
         self._abort_check = abort_check
         self._keep_part_on_abort = keep_part_on_abort
+        self._failover_resolver = failover_resolver
 
     def _is_aborted(self) -> bool:
         return bool(self._abort_check and self._abort_check())
@@ -52,26 +54,41 @@ class SegmentedHttpFD(FileDownloader):
             http_fd.add_progress_hook(ph)
         return http_fd.real_download(filename, info_dict)
 
-    def _probe_range_support(self, url: str, headers: HTTPHeaderDict, extensions: dict) -> Optional[int]:
-        """Probe whether the URL supports HTTP byte ranges and return total content length."""
-        probe_headers = HTTPHeaderDict(headers, {"Range": "bytes=0-0"})
-        req = Request(url, None, probe_headers, extensions=extensions)
-        try:
-            resp = self.ydl.urlopen(req)
-        except HTTPError:
-            return None
-        try:
-            status = getattr(resp, "status", None)
-            content_range = resp.headers.get("Content-Range")
-            start, end, total_len = parse_http_range(content_range)
-            if status == 206 and start == 0 and total_len and total_len >= _MIN_SEGMENTED_SIZE:
-                return int(total_len)
-            return None
-        finally:
+    def _probe_range_support(
+        self,
+        url: str,
+        headers: HTTPHeaderDict,
+        extensions: dict,
+    ) -> tuple[Optional[int], str]:
+        """Probe HTTP byte-range support, attempting CDN failover if transport fails."""
+        active_url = url
+        for attempt in range(2):
+            probe_headers = HTTPHeaderDict(headers, {"Range": "bytes=0-0"})
+            req = Request(active_url, None, probe_headers, extensions=extensions)
             try:
-                resp.close()
+                resp = self.ydl.urlopen(req)
+            except HTTPError:
+                return None, active_url
             except Exception:
-                pass
+                if attempt == 0 and self._failover_resolver is not None:
+                    alt = self._failover_resolver(active_url, dict(headers))
+                    if alt and alt != active_url:
+                        active_url = alt
+                        continue
+                raise
+            try:
+                status = getattr(resp, "status", None)
+                content_range = resp.headers.get("Content-Range")
+                start, _end, total_len = parse_http_range(content_range)
+                if status == 206 and start == 0 and total_len and total_len >= _MIN_SEGMENTED_SIZE:
+                    return int(total_len), active_url
+                return None, active_url
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+        return None, active_url
 
     @staticmethod
     def _build_segments(total_len: int, num_segments: int) -> list[SegmentProgress]:
@@ -167,7 +184,8 @@ class SegmentedHttpFD(FileDownloader):
         if impersonate_target is not None:
             extensions["impersonate"] = impersonate_target
 
-        total_len = self._probe_range_support(url, headers, extensions)
+        total_len, active_url = self._probe_range_support(url, headers, extensions)
+        info_dict["url"] = active_url
         if total_len is None:
             return self._fallback_http(filename, info_dict)
 
@@ -178,9 +196,11 @@ class SegmentedHttpFD(FileDownloader):
 
         state_lock = threading.Lock()
         rate_lock = threading.Lock()
+        url_lock = threading.Lock()
+        error_event = threading.Event()
+        current_url = [active_url]
         ratelimit = self.params.get("ratelimit") or 0
         start_time = time.monotonic()
-        initial_downloaded = sum(s.downloaded_bytes for s in segments)
         session_downloaded = 0
         last_hook_time = 0.0
         last_persist_time = 0.0
@@ -239,6 +259,18 @@ class SegmentedHttpFD(FileDownloader):
                         rate_window_start = time.monotonic()
                         rate_window_bytes = 0
 
+            def try_rotate_mirror(failed_url: str) -> bool:
+                if self._failover_resolver is None:
+                    return False
+                with url_lock:
+                    if current_url[0] != failed_url:
+                        return True
+                    alt = self._failover_resolver(failed_url, dict(headers))
+                    if alt and alt != failed_url:
+                        current_url[0] = alt
+                        return True
+                return False
+
             def download_segment(seg: SegmentProgress) -> None:
                 nonlocal session_downloaded
                 if seg.done:
@@ -247,19 +279,31 @@ class SegmentedHttpFD(FileDownloader):
                 while seg.start_byte + seg.downloaded_bytes <= seg.end_byte:
                     if self._is_aborted():
                         raise DownloadCancelled("Descarga cancelada/pausada")
+                    if error_event.is_set():
+                        return
+
+                    with url_lock:
+                        seg_url = current_url[0]
 
                     cur_start = seg.start_byte + seg.downloaded_bytes
                     sub_end = min(seg.end_byte, cur_start + _SUBCHUNK_BYTES - 1)
                     req_headers = HTTPHeaderDict(headers, {"Range": f"bytes={cur_start}-{sub_end}"})
-                    req = Request(url, None, req_headers, extensions=extensions)
+                    req = Request(seg_url, None, req_headers, extensions=extensions)
 
                     try:
                         resp = self.ydl.urlopen(req)
                     except Exception:
+                        if self._is_aborted():
+                            raise DownloadCancelled("Descarga cancelada/pausada")
+                        if error_event.is_set():
+                            return
+                        rotated = try_rotate_mirror(seg_url)
                         retries += 1
-                        if retries > _MAX_RETRIES_PER_SEGMENT or self._is_aborted():
+                        if retries > _MAX_RETRIES_PER_SEGMENT:
+                            error_event.set()
                             raise
-                        time.sleep(0.5 * retries)
+                        if not rotated:
+                            time.sleep(0.5 * retries)
                         continue
 
                     try:
@@ -268,6 +312,8 @@ class SegmentedHttpFD(FileDownloader):
                         while write_offset <= expected_end:
                             if self._is_aborted():
                                 raise DownloadCancelled("Descarga cancelada/pausada")
+                            if error_event.is_set():
+                                return
                             to_read = min(_READ_BLOCK_BYTES, expected_end - write_offset + 1)
                             data = resp.read(to_read)
                             if not data:
@@ -284,10 +330,17 @@ class SegmentedHttpFD(FileDownloader):
                     except DownloadCancelled:
                         raise
                     except Exception:
+                        if self._is_aborted():
+                            raise DownloadCancelled("Descarga cancelada/pausada")
+                        if error_event.is_set():
+                            return
+                        rotated = try_rotate_mirror(seg_url)
                         retries += 1
-                        if retries > _MAX_RETRIES_PER_SEGMENT or self._is_aborted():
+                        if retries > _MAX_RETRIES_PER_SEGMENT:
+                            error_event.set()
                             raise
-                        time.sleep(0.5 * retries)
+                        if not rotated:
+                            time.sleep(0.5 * retries)
                     finally:
                         try:
                             resp.close()
@@ -300,8 +353,12 @@ class SegmentedHttpFD(FileDownloader):
             emit_progress(force=True)
             with ThreadPoolExecutor(max_workers=len(segments)) as pool:
                 futures = [pool.submit(download_segment, seg) for seg in segments]
-                for fut in as_completed(futures):
-                    fut.result()
+                try:
+                    for fut in as_completed(futures):
+                        fut.result()
+                except Exception:
+                    error_event.set()
+                    raise
 
             emit_progress(force=True)
         except DownloadCancelled:

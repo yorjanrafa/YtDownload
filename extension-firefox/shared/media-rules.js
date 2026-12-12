@@ -1,5 +1,5 @@
 /**
- * Pure media classification and XDM-style network stream filtering rules.
+ * Pure media classification, domain mute matching, and download interception rules.
  */
 
 const PLATFORM_PATTERNS = [
@@ -20,9 +20,58 @@ const VIDEO_EXTS = new Set(['mp4', 'mkv', 'webm', 'mov', 'm4v', 'flv']);
 const AUDIO_EXTS = new Set(['mp3', 'm4a', 'aac', 'flac', 'ogg', 'opus', 'wav']);
 const STREAM_EXTS = new Set(['m3u8', 'mpd']);
 const SEGMENT_EXTS = new Set(['ts', 'm4s', 'm4f', 'cmfv', 'cmfa']);
+const GENERIC_MEDIA_STEMS = new Set([
+  'master', 'index', 'playlist', 'manifest', 'chunklist', 'prog_index',
+  'stream', 'video', 'audio', 'media', 'player', 'embed', 'playback',
+  'videoplayback', 'hls', 'dash', 'live', 'feed', 'download', 'file',
+  'untitled', 'source', 'main', 'watch', 'default', 'null', 'undefined',
+]);
+const INTERCEPT_EXTS = new Set([
+  'mp4', 'mkv', 'webm', 'mov', 'm4v', 'avi',
+  'mp3', 'm4a', 'aac', 'flac', 'ogg', 'opus', 'wav',
+  'zip', 'rar', '7z', 'tar', 'gz', 'xz', 'iso', 'deb', 'appimage', 'exe', 'msi',
+]);
 
 const MIN_VIDEO_BYTES = 150 * 1024;
 const MIN_AUDIO_BYTES = 50 * 1024;
+const MIN_INTERCEPT_BYTES = 512 * 1024;
+
+export function getHostname(url) {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+export function isGenericMediaName(rawName = '') {
+  const text = String(rawName || '').trim();
+  if (!text) return true;
+  if (/^https?:\/\//i.test(text)) return true;
+
+  const stem = text
+    .replace(/\.(m3u8|mpd|mp4|mkv|webm|mov|m4v|flv|mp3|m4a|aac|flac|ogg|opus|wav|ts|m4s)$/i, '')
+    .trim()
+    .toLowerCase();
+  if (!stem || stem.length <= 2) return true;
+  if (GENERIC_MEDIA_STEMS.has(stem)) return true;
+  if (/^(chunklist|prog_index|playlist|manifest|index|master|stream|video|audio|seg|segment|chunk|part|frag|init)[_-][a-z0-9]{1,14}$/i.test(stem)) {
+    return true;
+  }
+  if (/^\d{3,4}p?(_\d+k.*)?$/i.test(stem)) return true;
+  if (/^\d+$/.test(stem) || /^[a-f0-9]{16,}$/i.test(stem)) return true;
+  return false;
+}
+
+export function isDomainIgnored(hostname, ignoredDomains = []) {
+  const cleanHost = (hostname || '').toLowerCase().trim();
+  if (!cleanHost || !Array.isArray(ignoredDomains)) return false;
+  return ignoredDomains.some((dom) => {
+    const cleanDom = String(dom || '').toLowerCase().trim();
+    if (!cleanDom) return false;
+    return cleanHost === cleanDom || cleanHost.endsWith(`.${cleanDom}`);
+  });
+}
 
 export function detectPlatform(url) {
   if (!url || typeof url !== 'string') return null;
@@ -79,7 +128,6 @@ export function shouldIgnoreSniffedUrl(url, tabUrl = '') {
   if (!lower.startsWith('http://') && !lower.startsWith('https://')) return true;
   if (lower.startsWith('http://127.0.0.1') || lower.startsWith('http://localhost')) return true;
 
-  // Suppress raw googlevideo / DASH chunk spam when already on YouTube (handled as rich platform page)
   if (lower.includes('googlevideo.com/videoplayback')) return true;
   if (tabUrl && detectPlatform(tabUrl)?.name.startsWith('YouTube') && lower.includes('youtube.com/api/')) {
     return true;
@@ -88,7 +136,6 @@ export function shouldIgnoreSniffedUrl(url, tabUrl = '') {
   const ext = getUrlExtension(url);
   if (SEGMENT_EXTS.has(ext)) return true;
 
-  // Ignore small byte-range chunk fetches when not a manifest
   if (!STREAM_EXTS.has(ext) && /[?&](range|bytestart|sq|seg)=/i.test(lower)) {
     return true;
   }
@@ -133,7 +180,23 @@ export function classifyNetworkMedia({
     return null;
   }
 
-  const cleanTitle = extractFilename(url, contentDisposition, tabTitle || 'Archivo multimedia');
+  const cdName = contentDisposition ? extractFilename('', contentDisposition, '') : '';
+  const urlName = extractFilename(url, '', '');
+  const cleanTab = (tabTitle || '').replace(/\s+/g, ' ').trim();
+  const hasGoodTabTitle = Boolean(cleanTab && !isGenericMediaName(cleanTab));
+
+  let cleanTitle = '';
+  if (cdName && !isGenericMediaName(cdName)) {
+    cleanTitle = cdName;
+  } else if (streamKind === 'hls' || streamKind === 'dash') {
+    cleanTitle = hasGoodTabTitle
+      ? cleanTab
+      : (!isGenericMediaName(urlName) ? urlName : (cleanTab || urlName || 'Archivo multimedia'));
+  } else if (urlName && !isGenericMediaName(urlName)) {
+    cleanTitle = urlName;
+  } else {
+    cleanTitle = hasGoodTabTitle ? cleanTab : (urlName || cleanTab || 'Archivo multimedia');
+  }
   return {
     id: `${streamKind}:${url}`,
     url,
@@ -147,6 +210,23 @@ export function classifyNetworkMedia({
     isDirectStream: true,
     detectedAt: Date.now(),
   };
+}
+
+export function shouldInterceptBrowserDownload({ url = '', filename = '', mime = '', fileSize = 0 }) {
+  const lowerUrl = (url || '').toLowerCase();
+  if (!lowerUrl.startsWith('http://') && !lowerUrl.startsWith('https://')) return false;
+  if (lowerUrl.startsWith('http://127.0.0.1') || lowerUrl.startsWith('http://localhost')) return false;
+
+  if (Number.isFinite(fileSize) && fileSize > 0 && fileSize < MIN_INTERCEPT_BYTES) {
+    return false;
+  }
+
+  const extFromName = (filename || '').split('.').pop()?.toLowerCase() || '';
+  const extFromUrl = getUrlExtension(url);
+  const ext = INTERCEPT_EXTS.has(extFromName) ? extFromName : extFromUrl;
+  const cleanMime = (mime || '').split(';')[0].trim().toLowerCase();
+
+  return INTERCEPT_EXTS.has(ext) || cleanMime.startsWith('video/') || cleanMime.startsWith('audio/');
 }
 
 export function formatBytes(bytes) {

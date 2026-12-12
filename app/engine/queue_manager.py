@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+from pathlib import Path
 import threading
 import time
 from typing import Callable, Optional
@@ -11,7 +12,14 @@ from typing import Callable, Optional
 from yt_dlp.utils import DownloadCancelled
 
 from app.engine.extractor import download_thumbnail
-from app.engine.ytdlp_adapter import SmartYoutubeDL, build_ydl_opts, resolve_final_filepath
+from app.engine.ytdlp_adapter import (
+    SmartYoutubeDL,
+    build_ydl_opts,
+    download_direct_http,
+    is_direct_bypass_eligible,
+    resolve_final_filepath,
+)
+from app.utils.formatting import is_generic_media_title, pick_preferred_resource_title, resolve_collision_path
 from app.models import (
     DownloadJob,
     DownloadRequest,
@@ -104,6 +112,20 @@ class QueueManager:
                 1 for j in self._jobs.values() if j.status in {JobStatus.PENDING, JobStatus.FETCHING_INFO, JobStatus.DOWNLOADING, JobStatus.MERGING}
             )
 
+    def total_active_speed_bps(self) -> float:
+        with self._lock:
+            return sum(j.speed_bps for j in self._jobs.values() if j.status == JobStatus.DOWNLOADING)
+
+    def has_active_url(self, url: str) -> bool:
+        target = (url or "").strip()
+        if not target:
+            return False
+        with self._lock:
+            return any(
+                j.request.url == target and not j.status.is_terminal
+                for j in self._jobs.values()
+            )
+
     def set_max_concurrent(self, value: int) -> None:
         with self._lock:
             self.max_concurrent = max(1, min(4, int(value)))
@@ -152,6 +174,7 @@ class QueueManager:
                 media_type=base_request.media_type,
                 output_format=base_request.output_format,
                 quality=base_request.quality,
+                audio_quality=base_request.audio_quality,
                 segments=base_request.segments,
                 output_dir=base_request.output_dir,
                 filename_template=base_request.filename_template,
@@ -160,6 +183,8 @@ class QueueManager:
                 download_subtitles=base_request.download_subtitles,
                 subtitle_lang=base_request.subtitle_lang,
                 speed_limit_kbps=base_request.speed_limit_kbps,
+                collision_policy=base_request.collision_policy,
+                sponsorblock_remove=base_request.sponsorblock_remove,
             )
             thumb_path = download_thumbnail(item.thumbnail_url, item.video_id)
             meta = VideoMetadata(
@@ -331,6 +356,8 @@ class QueueManager:
             ).start()
 
     def _execute_job(self, job: DownloadJob, ctrl: _JobControl) -> None:
+        phase_state = {"dual": False, "video_total": 0, "video_done": False}
+
         def on_progress(data: dict) -> None:
             status = data.get("status")
             with self._lock:
@@ -338,10 +365,38 @@ class QueueManager:
                     job.status = JobStatus.DOWNLOADING
                     downloaded = int(data.get("downloaded_bytes") or 0)
                     total = data.get("total_bytes") or data.get("total_bytes_estimate")
-                    job.downloaded_bytes = downloaded
-                    if total:
-                        job.total_bytes = int(total)
-                        job.progress = min(1.0, max(0.0, downloaded / float(total)))
+                    info_d = data.get("info_dict") or {}
+                    vcodec = info_d.get("vcodec")
+                    acodec = info_d.get("acodec")
+                    is_video_only = vcodec not in (None, "none") and acodec == "none"
+                    is_audio_only = vcodec == "none" and acodec not in (None, "none")
+
+                    if is_video_only:
+                        phase_state["dual"] = True
+                        if total:
+                            phase_state["video_total"] = int(total)
+                            frac = min(1.0, max(0.0, downloaded / float(total)))
+                            job.progress = max(job.progress, frac * 0.85)
+                            job.total_bytes = int(total)
+                        job.downloaded_bytes = downloaded
+                        phase_label = "Video"
+                    elif is_audio_only and phase_state["dual"]:
+                        phase_state["video_done"] = True
+                        v_tot = phase_state["video_total"]
+                        if total:
+                            frac = min(1.0, max(0.0, downloaded / float(total)))
+                            job.progress = max(job.progress, 0.85 + frac * 0.13)
+                            job.total_bytes = v_tot + int(total)
+                        job.downloaded_bytes = v_tot + downloaded
+                        phase_label = "Audio"
+                    else:
+                        if total:
+                            frac = min(1.0, max(0.0, downloaded / float(total)))
+                            job.progress = max(job.progress, frac * 0.98)
+                            job.total_bytes = int(total)
+                        job.downloaded_bytes = downloaded
+                        phase_label = "Audio" if (job.request.media_type == "audio" or is_audio_only) else "Video"
+
                     job.speed_bps = float(data.get("speed") or 0.0)
                     eta = data.get("eta")
                     job.eta_seconds = int(eta) if eta is not None else None
@@ -349,23 +404,26 @@ class QueueManager:
                     if segs is not None:
                         job.segment_states = segs
 
-                    info_d = data.get("info_dict") or {}
-                    is_audio_stream = info_d.get("vcodec") == "none" and info_d.get("acodec") not in (None, "none")
-                    phase = "Audio" if (job.request.media_type == "audio" or is_audio_stream) else "Video"
                     pct_text = f"{job.progress * 100:.1f}%" if job.total_bytes else "..."
                     seg_note = f" ({len(job.segment_states)} seg)" if len(job.segment_states) > 1 else ""
-                    job.status_text = f"Descargando {phase}{seg_note} · {pct_text}"
+                    job.status_text = f"Descargando {phase_label}{seg_note} · {pct_text}"
                 elif status == "finished":
-                    job.progress = 1.0
                     job.speed_bps = 0.0
                     job.eta_seconds = 0
-                    job.status_text = "Procesando archivo..."
+                    if phase_state["dual"] and not phase_state["video_done"]:
+                        phase_state["video_done"] = True
+                        job.progress = max(job.progress, 0.85)
+                        job.status_text = "Video listo · preparando audio..."
+                    else:
+                        job.progress = max(job.progress, 0.98)
+                        job.status_text = "Procesando archivo..."
             self._emit("updated", job, throttle=(status == "downloading"))
 
         def on_postprocess(data: dict) -> None:
             if data.get("status") == "started":
                 with self._lock:
                     job.status = JobStatus.MERGING
+                    job.progress = max(job.progress, 0.98)
                     job.speed_bps = 0.0
                     job.status_text = "Combinando / convirtiendo con FFmpeg..."
                 self._emit("updated", job)
@@ -455,6 +513,15 @@ class QueueManager:
                 raise DownloadCancelled("Descarga detenida por usuario")
             on_progress(data)
 
+        if is_direct_bypass_eligible(job.request):
+            return download_direct_http(
+                job.request,
+                title_hint=job.title if job.title != job.request.url else "",
+                abort_check=ctrl.abort_event.is_set,
+                keep_part_on_abort=lambda: ctrl.keep_part,
+                progress_hook=abort_wrapped_progress,
+            )
+
         opts = build_ydl_opts(
             job.request,
             progress_hook=abort_wrapped_progress,
@@ -465,15 +532,48 @@ class QueueManager:
             abort_check=ctrl.abort_event.is_set,
             keep_part_on_abort=lambda: ctrl.keep_part,
         ) as ydl:
-            info = ydl.extract_info(job.request.url, download=True)
-            if not job.thumbnail_path and info and info.get("thumbnail"):
+            info = ydl.extract_info(job.request.url, download=False)
+            if not info:
+                raise RuntimeError("No se pudo obtener información del enlace.")
+            custom_title = pick_preferred_resource_title(
+                job.title,
+                stream_url=job.request.url,
+                referer_url=(job.request.http_headers or {}).get("Referer", ""),
+            )
+            if not job.thumbnail_path and info.get("thumbnail"):
                 vid = str(info.get("id") or job.id)
                 job.thumbnail_path = download_thumbnail(info.get("thumbnail"), vid)
                 job.video_id = str(info.get("id") or job.video_id)
                 job.channel = info.get("uploader") or info.get("channel") or job.channel
                 job.duration_sec = info.get("duration") or job.duration_sec
+
+            if info.get("_type") == "playlist":
+                info = ydl.extract_info(job.request.url, download=True)
+            else:
+                ie_title = str(info.get("title") or "").strip()
+                extractor_key = str(info.get("extractor_key") or info.get("extractor") or "").lower()
+                if custom_title and (is_generic_media_title(ie_title) or extractor_key == "generic"):
+                    info["title"] = custom_title
+                    info.pop("_filename", None)
+                expected = resolve_final_filepath(ydl, info, job.request)
+                if expected and Path(expected).exists():
+                    resolved_target, should_dl = resolve_collision_path(
+                        expected,
+                        job.request.collision_policy,
+                    )
+                    if not should_dl:
+                        size = Path(expected).stat().st_size
+                        return expected, size, info.get("title") or job.title
+                    if job.request.collision_policy == "auto_rename" and str(resolved_target) != expected:
+                        ydl.params["outtmpl"]["default"] = str(resolved_target.with_suffix(".%(ext)s"))
+                ydl.process_ie_result(info, download=True)
+
             final_path = resolve_final_filepath(ydl, info, job.request)
             size = os.path.getsize(final_path) if final_path and os.path.exists(final_path) else None
-            title = (info or {}).get("title") or job.title
+            raw_info_title = str((info or {}).get("title") or "").strip()
+            if custom_title and is_generic_media_title(raw_info_title):
+                title = custom_title
+            else:
+                title = raw_info_title or custom_title or job.title
             return final_path, size, title
 

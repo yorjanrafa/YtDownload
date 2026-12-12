@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -31,18 +32,21 @@ class LocalBridgeServer:
         queue_manager: QueueManager,
         get_settings: Callable[[], AppSettings],
         on_focus: Optional[Callable[[], None]] = None,
+        on_load_url: Optional[Callable[[str], None]] = None,
         state_path: Path = BRIDGE_STATE_PATH,
         port_range: range = BRIDGE_PORT_RANGE,
     ) -> None:
         self.queue_manager = queue_manager
         self._get_settings = get_settings
         self._on_focus = on_focus
+        self._on_load_url = on_load_url
         self._state_path = Path(state_path)
         self._port_range = port_range
 
         self._server: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self.port: Optional[int] = None
+        self._atexit_registered = False
 
     def start(self) -> int:
         """Bind to an available localhost port and serve requests in a daemon thread."""
@@ -121,6 +125,7 @@ class LocalBridgeServer:
                                 "media_type": s.default_media_type,
                                 "output_format": s.default_format,
                                 "quality": s.default_quality,
+                                "audio_quality": s.default_audio_quality,
                                 "segments": s.default_segments,
                                 "output_dir": s.output_dir,
                             },
@@ -160,6 +165,18 @@ class LocalBridgeServer:
                     self._send_json(200, {"ok": True}, origin)
                     return
 
+                if self.path == "/api/load_url":
+                    url = str(payload.get("url") or "").strip()
+                    if not url:
+                        self._send_json(400, {"ok": False, "error": "URL vacía"}, origin)
+                        return
+                    if bridge._on_load_url:
+                        bridge._on_load_url(url)
+                    elif bridge._on_focus:
+                        bridge._on_focus()
+                    self._send_json(200, {"ok": True}, origin)
+                    return
+
                 if self.path == "/api/enqueue":
                     try:
                         settings = bridge._get_settings()
@@ -186,6 +203,9 @@ class LocalBridgeServer:
                 self._server = server
                 self.port = int(server.server_port)
                 self._write_state()
+                if not self._atexit_registered:
+                    atexit.register(self.stop)
+                    self._atexit_registered = True
                 self._thread = threading.Thread(target=server.serve_forever, daemon=True, name="bridge-http")
                 self._thread.start()
                 return self.port

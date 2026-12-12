@@ -6,13 +6,15 @@ from typing import Optional
 
 from app.config import (
     AUDIO_FORMATS,
+    AUDIO_QUALITIES,
+    COLLISION_POLICIES,
     DATA_DIR,
     SEGMENT_COUNTS,
     VIDEO_FORMATS,
     VIDEO_QUALITIES,
 )
 from app.models import AppSettings, DownloadRequest, VideoMetadata
-from app.utils.formatting import is_valid_url
+from app.utils.formatting import is_valid_url, pick_preferred_resource_title
 
 
 BRIDGE_HOST = "127.0.0.1"
@@ -40,6 +42,10 @@ def is_extension_origin(origin: Optional[str]) -> bool:
     return any(lowered.startswith(prefix) for prefix in _ALLOWED_ORIGIN_PREFIXES)
 
 
+def _clean_header_value(raw: object) -> str:
+    return str(raw or "").replace("\r", "").replace("\n", "").strip()
+
+
 def payload_to_download_request(
     payload: dict,
     settings: AppSettings,
@@ -54,13 +60,20 @@ def payload_to_download_request(
         media_type = "video"
 
     raw_fmt = str(payload.get("output_format") or settings.default_format).lower().strip()
+    is_direct_stream = bool(payload.get("is_direct_stream"))
     if media_type == "audio":
         output_format = raw_fmt if raw_fmt in AUDIO_FORMATS else "mp3"
     else:
-        output_format = raw_fmt if raw_fmt in VIDEO_FORMATS else "mp4"
+        if raw_fmt in VIDEO_FORMATS or is_direct_stream:
+            output_format = raw_fmt or "mp4"
+        else:
+            output_format = "mp4"
 
     raw_quality = str(payload.get("quality") or settings.default_quality).strip()
     quality = raw_quality if raw_quality in VIDEO_QUALITIES else "Mejor"
+
+    raw_audio_q = str(payload.get("audio_quality") or settings.default_audio_quality).strip()
+    audio_quality = raw_audio_q if raw_audio_q in AUDIO_QUALITIES else "192"
 
     try:
         segments = int(payload.get("segments") or settings.default_segments)
@@ -70,19 +83,22 @@ def payload_to_download_request(
         segments = max(1, min(16, segments))
 
     headers: dict[str, str] = {}
-    if payload.get("is_direct_stream"):
-        referer = str(payload.get("referer") or "").strip()
-        user_agent = str(payload.get("user_agent") or "").strip()
-        if referer and is_valid_url(referer):
-            headers["Referer"] = referer
-        if user_agent:
-            headers["User-Agent"] = user_agent
+    referer = _clean_header_value(payload.get("referer"))
+    user_agent = _clean_header_value(payload.get("user_agent"))
+    cookies = _clean_header_value(payload.get("cookies"))
+    if referer and is_valid_url(referer):
+        headers["Referer"] = referer
+    if user_agent:
+        headers["User-Agent"] = user_agent
+    if cookies:
+        headers["Cookie"] = cookies
 
     req = DownloadRequest(
         url=url,
         media_type=media_type,
         output_format=output_format,
         quality=quality,
+        audio_quality=audio_quality,
         segments=segments,
         output_dir=str(payload.get("output_dir") or settings.output_dir),
         filename_template=settings.filename_template,
@@ -90,16 +106,20 @@ def payload_to_download_request(
         embed_metadata=settings.embed_metadata,
         speed_limit_kbps=settings.speed_limit_kbps,
         http_headers=headers,
+        is_direct_stream=is_direct_stream,
+        collision_policy=settings.collision_policy if settings.collision_policy in COLLISION_POLICIES else "auto_rename",
+        sponsorblock_remove=settings.sponsorblock_remove,
     )
 
     title = str(payload.get("title") or "").strip()
     channel = str(payload.get("channel") or "").strip()
+    resolved_title = pick_preferred_resource_title(title, stream_url=url, referer_url=referer)
     meta: Optional[VideoMetadata] = None
-    if title or channel:
+    if resolved_title or title or channel:
         meta = VideoMetadata(
             video_id="",
             url=url,
-            title=title or url,
+            title=resolved_title or title or channel or url,
             channel=channel,
         )
 

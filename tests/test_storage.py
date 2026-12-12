@@ -96,15 +96,35 @@ def test_queue_and_settings_persistence(tmp_path: Path):
     db = Database(tmp_path / "queue.db")
     qrepo = QueueRepository(db)
 
-    settings = AppSettings(default_segments=8, max_concurrent_downloads=3, theme_mode="light")
+    settings = AppSettings(
+        default_segments=8,
+        max_concurrent_downloads=3,
+        theme_mode="light",
+        default_audio_quality="320",
+        minimize_to_tray=False,
+        collision_policy="overwrite",
+        sponsorblock_remove=True,
+    )
     qrepo.save_settings(settings)
     loaded = qrepo.load_settings()
     assert loaded.default_segments == 8
     assert loaded.max_concurrent_downloads == 3
     assert loaded.theme_mode == "light"
+    assert loaded.default_audio_quality == "320"
+    assert loaded.minimize_to_tray is False
+    assert loaded.collision_policy == "overwrite"
+    assert loaded.sponsorblock_remove is True
 
     job = DownloadJob(
-        request=DownloadRequest(url="https://youtube.com/watch?v=abc", segments=8),
+        request=DownloadRequest(
+            url="https://youtube.com/watch?v=abc",
+            segments=8,
+            audio_quality="192",
+            is_direct_stream=True,
+            collision_policy="skip",
+            sponsorblock_remove=True,
+            http_headers={"Referer": "https://youtube.com/", "Cookie": "SID=secret"},
+        ),
         title="Test Video",
         status=JobStatus.DOWNLOADING,
         progress=0.45,
@@ -118,6 +138,12 @@ def test_queue_and_settings_persistence(tmp_path: Path):
     assert restored[0].id == job.id
     assert restored[0].status == JobStatus.PAUSED
     assert restored[0].progress == 0.45
+    assert restored[0].request.audio_quality == "192"
+    assert restored[0].request.is_direct_stream is True
+    assert restored[0].request.collision_policy == "skip"
+    assert restored[0].request.sponsorblock_remove is True
+    assert "Cookie" not in restored[0].request.http_headers
+    assert restored[0].request.http_headers.get("Referer") == "https://youtube.com/"
 
     qrepo.delete_job(job.id)
     assert qrepo.load_restorable_jobs() == []

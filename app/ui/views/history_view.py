@@ -11,6 +11,7 @@ from app.engine.queue_manager import QueueManager
 from app.models import AppSettings, DownloadRequest, HistoryEntry
 from app.storage.history_repo import HistoryRepository
 from app.ui import theme
+from app.ui.components.error_dialog import show_error_detail_dialog
 from app.ui.components.history_card import HistoryCard
 from app.utils.formatting import format_bytes
 from app.utils.system import copy_to_clipboard, open_file, open_in_folder
@@ -18,6 +19,8 @@ from app.utils.system import copy_to_clipboard, open_file, open_in_folder
 
 class HistoryView(ctk.CTkFrame):
     """Persistent download history explorer with search, filters, and quick actions."""
+
+    PAGE_SIZE = 40
 
     def __init__(
         self,
@@ -33,7 +36,7 @@ class HistoryView(ctk.CTkFrame):
         self._get_settings = get_settings
         self._on_navigate_queue = on_navigate_queue
         self._search_after_id: Optional[str] = None
-        self._limit = 60
+        self._limit = self.PAGE_SIZE
 
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(2, weight=1)
@@ -103,7 +106,7 @@ class HistoryView(ctk.CTkFrame):
             variable=self.filter_var,
             selected_color=theme.ACCENT_PRIMARY,
             selected_hover_color=theme.ACCENT_HOVER,
-            command=lambda _v: self.refresh(),
+            command=lambda _v: self._reset_and_refresh(),
         ).grid(row=0, column=1, padx=(0, 10), pady=10)
 
         self.scroll = ctk.CTkScrollableFrame(self, fg_color="transparent")
@@ -113,7 +116,18 @@ class HistoryView(ctk.CTkFrame):
     def _on_search_typed(self, *_args) -> None:
         if self._search_after_id is not None:
             self.after_cancel(self._search_after_id)
-        self._search_after_id = self.after(160, self.refresh)
+        self._search_after_id = self.after(160, self._reset_and_refresh)
+
+    def _reset_and_refresh(self) -> None:
+        self._limit = self.PAGE_SIZE
+        self.refresh()
+
+    def _load_more(self) -> None:
+        self._limit += self.PAGE_SIZE
+        self.refresh()
+
+    def _handle_show_error(self, entry: HistoryEntry) -> None:
+        show_error_detail_dialog(self.winfo_toplevel(), entry.title, entry.error_message or "")
 
     def refresh(self) -> None:
         self._search_after_id = None
@@ -127,11 +141,13 @@ class HistoryView(ctk.CTkFrame):
 
         cat_map = {"Todos": "all", "Video": "video", "Audio": "audio", "Errores": "error"}
         category = cat_map.get(self.filter_var.get(), "all")
-        entries = self.history_repo.list_entries(
+        rows = self.history_repo.list_entries(
             search=self.search_var.get(),
             category=category,
-            limit=self._limit,
+            limit=self._limit + 1,
         )
+        has_more = len(rows) > self._limit
+        entries = rows[: self._limit]
 
         if not entries:
             ctk.CTkLabel(
@@ -151,8 +167,23 @@ class HistoryView(ctk.CTkFrame):
                 on_copy_url=self._handle_copy_url,
                 on_redownload=self._handle_redownload,
                 on_delete=self._handle_delete_entry,
+                on_show_error=self._handle_show_error,
             )
             card.grid(row=idx, column=0, padx=6, pady=(0, 10), sticky="ew")
+
+        if has_more:
+            ctk.CTkButton(
+                self.scroll,
+                text="Cargar más...",
+                height=34,
+                width=160,
+                corner_radius=8,
+                fg_color=theme.BTN_SECONDARY,
+                hover_color=theme.BTN_SECONDARY_HOVER,
+                text_color=theme.TEXT_PRIMARY,
+                font=theme.font_small(bold=True),
+                command=self._load_more,
+            ).grid(row=len(entries), column=0, pady=(4, 14))
 
     def _handle_open_file(self, entry: HistoryEntry) -> None:
         if not entry.file_path:
@@ -187,6 +218,9 @@ class HistoryView(ctk.CTkFrame):
             embed_thumbnail=settings.embed_thumbnail,
             embed_metadata=settings.embed_metadata,
             speed_limit_kbps=settings.speed_limit_kbps,
+            audio_quality=settings.default_audio_quality,
+            collision_policy=settings.collision_policy,
+            sponsorblock_remove=settings.sponsorblock_remove,
         )
         self.queue_manager.enqueue(req, priority=5)
         self._on_navigate_queue()

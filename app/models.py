@@ -98,6 +98,7 @@ class DownloadRequest:
     media_type: str = "video"  # "video" | "audio"
     output_format: str = "mp4"
     quality: str = "Mejor"
+    audio_quality: str = "192"
     segments: int = 4
     output_dir: str = field(default_factory=lambda: str(DEFAULT_DOWNLOADS_DIR))
     filename_template: str = DEFAULT_FILENAME_TEMPLATE
@@ -107,6 +108,9 @@ class DownloadRequest:
     subtitle_lang: str = "es"
     speed_limit_kbps: int = 0
     http_headers: dict[str, str] = field(default_factory=dict)
+    is_direct_stream: bool = False
+    collision_policy: str = "auto_rename"
+    sponsorblock_remove: bool = False
 
 
 @dataclass(slots=True)
@@ -166,6 +170,7 @@ class AppSettings:
     default_media_type: str = "video"
     default_format: str = "mp4"
     default_quality: str = "Mejor"
+    default_audio_quality: str = "192"
     default_segments: int = 4
     max_concurrent_downloads: int = 2
     filename_template: str = DEFAULT_FILENAME_TEMPLATE
@@ -173,5 +178,8 @@ class AppSettings:
     embed_thumbnail: bool = True
     embed_metadata: bool = True
     desktop_notifications: bool = True
+    minimize_to_tray: bool = True
+    collision_policy: str = "auto_rename"
+    sponsorblock_remove: bool = False
     speed_limit_kbps: int = 0
 

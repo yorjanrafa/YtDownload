@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
 
@@ -83,10 +84,25 @@ def pick_color(pair: tuple[str, str]) -> str:
     return pair[1] if mode == "dark" else pair[0]
 
 
+_THUMB_CACHE: OrderedDict[tuple[str, tuple[int, int]], ctk.CTkImage] = OrderedDict()
+_THUMB_CACHE_MAX = 80
+
+
+def clear_thumbnail_memory_cache() -> None:
+    """Drop in-memory CTkImage thumbnail references."""
+    _THUMB_CACHE.clear()
+
+
 def load_ctk_thumbnail(path: Optional[str], size: tuple[int, int]) -> Optional[ctk.CTkImage]:
-    """Load a cached image file into a CTkImage resized to target dimensions."""
+    """Load a cached image file into a CTkImage resized to target dimensions (LRU cached)."""
     if not path:
         return None
+    cache_key = (str(path), size)
+    cached = _THUMB_CACHE.get(cache_key)
+    if cached is not None:
+        _THUMB_CACHE.move_to_end(cache_key)
+        return cached
+
     target = Path(path)
     if not target.is_file():
         return None
@@ -97,7 +113,11 @@ def load_ctk_thumbnail(path: Optional[str], size: tuple[int, int]) -> Optional[c
             canvas = Image.new("RGB", size, (22, 26, 35))
             offset = ((size[0] - img.width) // 2, (size[1] - img.height) // 2)
             canvas.paste(img, offset)
-            return ctk.CTkImage(light_image=canvas, dark_image=canvas, size=size)
+            ctk_img = ctk.CTkImage(light_image=canvas, dark_image=canvas, size=size)
+            _THUMB_CACHE[cache_key] = ctk_img
+            while len(_THUMB_CACHE) > _THUMB_CACHE_MAX:
+                _THUMB_CACHE.popitem(last=False)
+            return ctk_img
     except Exception:
         return None
 

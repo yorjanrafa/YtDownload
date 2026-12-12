@@ -71,6 +71,7 @@ class QueueCard(ctk.CTkFrame):
         on_move_down: Callable[[str], None],
         on_open_file: Callable[[str], None],
         on_open_folder: Callable[[str], None],
+        on_show_error: Optional[Callable[[DownloadJob], None]] = None,
     ) -> None:
         super().__init__(
             master,
@@ -79,6 +80,7 @@ class QueueCard(ctk.CTkFrame):
             border_color=theme.BORDER_SUBTLE,
             corner_radius=10,
         )
+        self._job = job
         self.job_id = job.id
         self._file_path: Optional[str] = job.file_path
         self._thumb_path_loaded: Optional[str] = None
@@ -94,6 +96,7 @@ class QueueCard(ctk.CTkFrame):
         self._on_move_down = on_move_down
         self._on_open_file = on_open_file
         self._on_open_folder = on_open_folder
+        self._on_show_error = on_show_error
 
         self.grid_columnconfigure(1, weight=1)
 
@@ -175,6 +178,7 @@ class QueueCard(ctk.CTkFrame):
         self.update_from_job(job)
 
     def update_from_job(self, job: DownloadJob) -> None:
+        self._job = job
         self._file_path = job.file_path
         if job.thumbnail_path and job.thumbnail_path != self._thumb_path_loaded:
             img = theme.load_ctk_thumbnail(job.thumbnail_path, self.THUMB_SIZE)
@@ -251,6 +255,8 @@ class QueueCard(ctk.CTkFrame):
             self._add_btn("Carpeta", 70, theme.BTN_SECONDARY, theme.BTN_SECONDARY_HOVER, lambda: self._file_path and self._on_open_folder(self._file_path), btn_kwargs)
             self._add_btn("Quitar", 64, theme.BTN_SECONDARY, theme.BTN_SECONDARY_HOVER, lambda: self._on_remove(self.job_id), btn_kwargs)
         else:
+            if self._on_show_error and self._job.error_message:
+                self._add_btn("Detalle", 68, theme.BTN_SECONDARY, theme.BTN_SECONDARY_HOVER, lambda: self._on_show_error(self._job), btn_kwargs)
             self._add_btn("Reintentar", 82, theme.ACCENT_PRIMARY, theme.ACCENT_HOVER, lambda: self._on_retry(self.job_id), btn_kwargs, text_color="white")
             self._add_btn("Quitar", 64, theme.BTN_SECONDARY, theme.BTN_SECONDARY_HOVER, lambda: self._on_remove(self.job_id), btn_kwargs)
 

@@ -55,16 +55,39 @@ def _http_json(port: int, path: str, method: str = "GET", body: Optional[dict] =
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def find_running_bridge(state_path: Path = BRIDGE_STATE_PATH) -> Optional[dict]:
-    """Locate a running YtDownload Pro local bridge server."""
+    """Locate a running YtDownload Pro local bridge server and prune stale state files."""
     candidates: list[int] = []
     if state_path.is_file():
         try:
             state = json.loads(state_path.read_text(encoding="utf-8"))
-            if state.get("port"):
+            pid = int(state.get("pid") or 0)
+            if pid and not _is_pid_alive(pid):
+                try:
+                    state_path.unlink()
+                except OSError:
+                    pass
+            elif state.get("port"):
                 candidates.append(int(state["port"]))
         except Exception:
-            pass
+            try:
+                state_path.unlink()
+            except OSError:
+                pass
     for p in BRIDGE_PORT_RANGE:
         if p not in candidates:
             candidates.append(p)
@@ -78,6 +101,22 @@ def find_running_bridge(state_path: Path = BRIDGE_STATE_PATH) -> Optional[dict]:
         except Exception:
             continue
     return None
+
+
+def focus_existing_instance(initial_url: Optional[str] = None, state_path: Path = BRIDGE_STATE_PATH) -> bool:
+    """If an instance is already running, focus it (and optionally load a URL) and return True."""
+    running = find_running_bridge(state_path=state_path)
+    if not running:
+        return False
+    port = int(running["port"])
+    try:
+        if initial_url:
+            _http_json(port, "/api/load_url", method="POST", body={"url": initial_url}, timeout=1.5)
+        else:
+            _http_json(port, "/api/focus", method="POST", body={}, timeout=1.5)
+        return True
+    except Exception:
+        return False
 
 
 def launch_desktop_app() -> None:
@@ -143,6 +182,7 @@ def handle_request(msg: dict) -> dict[str, Any]:
                 "media_type": "video",
                 "output_format": "mp4",
                 "quality": "Mejor",
+                "audio_quality": "192",
                 "segments": 4,
                 "output_dir": str(DEFAULT_DOWNLOADS_DIR),
             },

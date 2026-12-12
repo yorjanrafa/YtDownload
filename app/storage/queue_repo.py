@@ -16,6 +16,11 @@ class QueueRepository:
         self.db = db
 
     def save_job(self, job: DownloadJob) -> None:
+        req_dict = asdict(job.request)
+        if req_dict.get("http_headers"):
+            req_dict["http_headers"] = {
+                k: v for k, v in req_dict["http_headers"].items() if k.lower() != "cookie"
+            }
         payload = {
             "id": job.id,
             "video_id": job.video_id,
@@ -30,7 +35,7 @@ class QueueRepository:
             "status_text": job.status_text,
             "priority": job.priority,
             "created_at": job.created_at,
-            "request": asdict(job.request),
+            "request": req_dict,
         }
         with self.db.transaction() as conn:
             conn.execute(

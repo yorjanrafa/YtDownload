@@ -1,6 +1,7 @@
 /**
- * Content script: detects playing/loaded video & audio elements and renders a subtle
- * XDM-style Shadow DOM floating pill + inline quick-selector when enabled.
+ * Content script (runs in all_frames): detects playing/loaded <video> and <audio>,
+ * tracks player size with ResizeObserver, supports per-site muting, and renders
+ * a subtle light/dark Shadow DOM floating pill + inline selector + toast notifications.
  */
 
 (() => {
@@ -8,22 +9,29 @@
 
   const ext = globalThis.browser ?? globalThis.chrome;
   const HOST_ID = 'ytdownload-pro-floating-host';
+  const IS_TOP_FRAME = window === window.top;
 
   const VIDEO_FORMATS = ['mp4', 'mkv', 'webm'];
   const AUDIO_FORMATS = ['mp3', 'm4a', 'flac', 'opus', 'wav'];
   const QUALITIES = ['Mejor', '2160p', '1440p', '1080p', '720p', '480p', '360p'];
+  const AUDIO_QUALITIES = ['Original', '320', '256', '192', '128'];
   const SEGMENTS = [1, 2, 4, 8, 16];
 
   let floatingEnabled = true;
+  let ignoredDomains = [];
   let dismissedForUrl = '';
   let lastUrl = location.href;
   let detectedItems = [];
   let activeMediaEl = null;
+  let observedVideoEl = null;
+  let resizeObserver = null;
   let panelOpen = false;
+  let toastTimer = null;
   let defaults = {
     media_type: 'video',
     output_format: 'mp4',
     quality: 'Mejor',
+    audio_quality: '192',
     segments: 4,
   };
 
@@ -32,7 +40,16 @@
   let wrapperEl = null;
   let pillBtn = null;
   let panelEl = null;
+  let toastEl = null;
   let rafPending = false;
+
+  function isHostMuted() {
+    const host = (location.hostname || '').toLowerCase();
+    return ignoredDomains.some((dom) => {
+      const d = String(dom || '').toLowerCase().trim();
+      return d && (host === d || host.endsWith(`.${d}`));
+    });
+  }
 
   function sendRuntime(msg) {
     return new Promise((resolve) => {
@@ -78,6 +95,18 @@
     return null;
   }
 
+  function syncObservedVideo(el) {
+    if (typeof ResizeObserver === 'undefined') return;
+    if (!resizeObserver) {
+      resizeObserver = new ResizeObserver(scheduleUpdate);
+    }
+    if (observedVideoEl !== el) {
+      if (observedVideoEl) resizeObserver.unobserve(observedVideoEl);
+      observedVideoEl = el || null;
+      if (observedVideoEl) resizeObserver.observe(observedVideoEl);
+    }
+  }
+
   function ensureShadowUi() {
     if (hostEl && document.documentElement.contains(hostEl)) return;
 
@@ -90,7 +119,25 @@
     style.textContent = `
       :host {
         color-scheme: light dark;
+        --bg-panel: light-dark(#ffffff, #151922);
+        --bg-input: light-dark(#eef2f6, #1e2430);
+        --border: light-dark(#d4dbe5, #2a3244);
+        --text: light-dark(#111827, #f3f4f6);
+        --muted: light-dark(#4b5563, #9ca3af);
+        --accent: light-dark(#059669, #10b981);
+        --accent-hover: light-dark(#047857, #34d399);
         font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      }
+      @media (prefers-color-scheme: dark) {
+        :host {
+          --bg-panel: #151922;
+          --bg-input: #1e2430;
+          --border: #2a3244;
+          --text: #f3f4f6;
+          --muted: #9ca3af;
+          --accent: #10b981;
+          --accent-hover: #34d399;
+        }
       }
       .wrap {
         position: fixed;
@@ -106,9 +153,9 @@
       .pill-row {
         display: inline-flex;
         align-items: center;
-        background: rgba(15, 17, 23, 0.88);
+        background: rgba(15, 17, 23, 0.9);
         color: #f9fafb;
-        border: 1px solid rgba(16, 185, 129, 0.55);
+        border: 1px solid rgba(16, 185, 129, 0.6);
         border-radius: 999px;
         box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
         backdrop-filter: blur(8px);
@@ -151,13 +198,13 @@
         background: rgba(255, 255, 255, 0.1);
       }
       .panel {
-        width: 268px;
-        background: #151922;
-        color: #f3f4f6;
-        border: 1px solid #2a3244;
+        width: 274px;
+        background: var(--bg-panel);
+        color: var(--text);
+        border: 1px solid var(--border);
         border-radius: 12px;
         padding: 12px;
-        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.38);
         pointer-events: auto;
         display: none;
         flex-direction: column;
@@ -167,13 +214,33 @@
       .panel.open {
         display: flex;
       }
+      .panel-hdr {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
       .panel-title {
         font-weight: 700;
         font-size: 12px;
-        color: #f9fafb;
+        color: var(--text);
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
+      }
+      .mute-btn {
+        appearance: none;
+        border: 1px solid var(--border);
+        background: var(--bg-input);
+        color: var(--muted);
+        border-radius: 5px;
+        font: 600 10px/1 system-ui, sans-serif;
+        padding: 4px 6px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .mute-btn:hover {
+        color: var(--text);
       }
       .row {
         display: grid;
@@ -184,14 +251,14 @@
         display: flex;
         flex-direction: column;
         gap: 3px;
-        color: #9ca3af;
+        color: var(--muted);
         font-size: 11px;
         font-weight: 600;
       }
       select {
-        background: #1e2430;
-        color: #f3f4f6;
-        border: 1px solid #333f54;
+        background: var(--bg-input);
+        color: var(--text);
+        border: 1px solid var(--border);
         border-radius: 6px;
         padding: 5px 6px;
         font: 500 12px system-ui, sans-serif;
@@ -203,14 +270,14 @@
         appearance: none;
         border: 0;
         border-radius: 8px;
-        background: #10b981;
-        color: #06281e;
+        background: var(--accent);
+        color: #ffffff;
         font: 700 12px system-ui, sans-serif;
         padding: 8px 10px;
         cursor: pointer;
       }
       .send-btn:hover:not(:disabled) {
-        background: #34d399;
+        background: var(--accent-hover);
       }
       .send-btn:disabled {
         opacity: 0.6;
@@ -218,11 +285,31 @@
       }
       .status {
         font-size: 11px;
-        color: #34d399;
+        color: var(--accent);
         min-height: 14px;
       }
       .status.err {
-        color: #f87171;
+        color: #ef4444;
+      }
+      .toast {
+        position: fixed;
+        bottom: 20px;
+        right: 20px;
+        background: #151922;
+        color: #f3f4f6;
+        border: 1px solid #10b981;
+        border-radius: 9px;
+        padding: 9px 13px;
+        font: 600 12px system-ui, sans-serif;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+        display: none;
+        pointer-events: auto;
+      }
+      .toast.show {
+        display: block;
+      }
+      .toast.err {
+        border-color: #ef4444;
       }
     `;
 
@@ -249,7 +336,10 @@
     panelEl = document.createElement('div');
     panelEl.className = 'panel';
     panelEl.innerHTML = `
-      <div class="panel-title" id="ytdl-title">Video detectado</div>
+      <div class="panel-hdr">
+        <div class="panel-title" id="ytdl-title">Video detectado</div>
+        <button type="button" class="mute-btn" id="ytdl-mute" title="No mostrar en este sitio">Silenciar sitio</button>
+      </div>
       <div class="row">
         <label>Tipo
           <select id="ytdl-type">
@@ -262,7 +352,7 @@
         </label>
       </div>
       <div class="row">
-        <label>Calidad
+        <label id="ytdl-qual-label">Calidad
           <select id="ytdl-quality"></select>
         </label>
         <label>Segmentos
@@ -273,10 +363,15 @@
       <div class="status" id="ytdl-status" role="status"></div>
     `;
 
+    toastEl = document.createElement('div');
+    toastEl.className = 'toast';
+    toastEl.setAttribute('role', 'status');
+
     wrapperEl.appendChild(pillRow);
     wrapperEl.appendChild(panelEl);
     shadow.appendChild(style);
     shadow.appendChild(wrapperEl);
+    shadow.appendChild(toastEl);
     (document.body || document.documentElement).appendChild(hostEl);
 
     const typeSel = shadow.getElementById('ytdl-type');
@@ -284,14 +379,9 @@
     const qualSel = shadow.getElementById('ytdl-quality');
     const segSel = shadow.getElementById('ytdl-segments');
     const sendBtn = shadow.getElementById('ytdl-send');
+    const muteBtn = shadow.getElementById('ytdl-mute');
     const statusEl = shadow.getElementById('ytdl-status');
 
-    for (const q of QUALITIES) {
-      const opt = document.createElement('option');
-      opt.value = q;
-      opt.textContent = q;
-      qualSel.appendChild(opt);
-    }
     for (const s of SEGMENTS) {
       const opt = document.createElement('option');
       opt.value = String(s);
@@ -299,10 +389,10 @@
       segSel.appendChild(opt);
     }
 
-    const syncFormats = () => {
+    const syncFormatsAndQuality = () => {
       const isAudio = typeSel.value === 'audio';
       const list = isAudio ? AUDIO_FORMATS : VIDEO_FORMATS;
-      const prev = fmtSel.value;
+      const prevFmt = fmtSel.value;
       fmtSel.innerHTML = '';
       for (const f of list) {
         const opt = document.createElement('option');
@@ -310,17 +400,33 @@
         opt.textContent = f.toUpperCase();
         fmtSel.appendChild(opt);
       }
-      if (list.includes(prev)) {
-        fmtSel.value = prev;
-      } else if (isAudio) {
-        fmtSel.value = AUDIO_FORMATS.includes(defaults.output_format) ? defaults.output_format : 'mp3';
+      if (list.includes(prevFmt)) {
+        fmtSel.value = prevFmt;
       } else {
-        fmtSel.value = VIDEO_FORMATS.includes(defaults.output_format) ? defaults.output_format : 'mp4';
+        fmtSel.value = isAudio ? 'mp3' : 'mp4';
       }
-      qualSel.disabled = isAudio;
+
+      qualSel.innerHTML = '';
+      if (isAudio) {
+        for (const aq of AUDIO_QUALITIES) {
+          const opt = document.createElement('option');
+          opt.value = aq;
+          opt.textContent = aq === 'Original' ? 'Original' : `${aq} kbps`;
+          qualSel.appendChild(opt);
+        }
+        qualSel.value = AUDIO_QUALITIES.includes(defaults.audio_quality) ? defaults.audio_quality : '192';
+      } else {
+        for (const q of QUALITIES) {
+          const opt = document.createElement('option');
+          opt.value = q;
+          opt.textContent = q;
+          qualSel.appendChild(opt);
+        }
+        qualSel.value = QUALITIES.includes(defaults.quality) ? defaults.quality : 'Mejor';
+      }
     };
 
-    typeSel.addEventListener('change', syncFormats);
+    typeSel.addEventListener('change', syncFormatsAndQuality);
 
     pillBtn.addEventListener('click', async () => {
       panelOpen = !panelOpen;
@@ -335,8 +441,7 @@
         const primary = pickPrimaryItem();
         shadow.getElementById('ytdl-title').textContent = primary?.title || document.title || location.href;
         typeSel.value = primary?.mediaType === 'audio' ? 'audio' : (defaults.media_type || 'video');
-        syncFormats();
-        qualSel.value = QUALITIES.includes(defaults.quality) ? defaults.quality : 'Mejor';
+        syncFormatsAndQuality();
         segSel.value = String(SEGMENTS.includes(defaults.segments) ? defaults.segments : 4);
       }
     });
@@ -348,9 +453,21 @@
       wrapperEl.classList.remove('visible');
     });
 
+    muteBtn.addEventListener('click', async () => {
+      const domain = (location.hostname || '').toLowerCase();
+      if (domain) {
+        await sendRuntime({ type: 'IGNORE_DOMAIN', domain });
+        if (!ignoredDomains.includes(domain)) ignoredDomains.push(domain);
+      }
+      panelOpen = false;
+      panelEl.classList.remove('open');
+      wrapperEl.classList.remove('visible');
+    });
+
     sendBtn.addEventListener('click', async () => {
       const primary = pickPrimaryItem();
       const targetUrl = primary?.url || location.href;
+      const isAudio = typeSel.value === 'audio';
       sendBtn.disabled = true;
       statusEl.className = 'status';
       statusEl.textContent = 'Enviando a YtDownload Pro...';
@@ -362,7 +479,8 @@
           title: primary?.title || document.title || targetUrl,
           media_type: typeSel.value,
           output_format: fmtSel.value,
-          quality: qualSel.value,
+          quality: isAudio ? 'Mejor' : qualSel.value,
+          audio_quality: isAudio ? qualSel.value : (defaults.audio_quality || '192'),
           segments: Number(segSel.value) || 4,
           is_direct_stream: Boolean(primary?.isDirectStream),
           referer: primary?.referer || location.href,
@@ -374,7 +492,7 @@
       if (reply?.ok) {
         statusEl.textContent = reply.launched
           ? 'YtDownload Pro iniciada y descarga encolada.'
-          : 'Agregado a la cola de YtDownload Pro.';
+          : '✓ Agregado a la cola de YtDownload Pro.';
       } else {
         statusEl.className = 'status err';
         statusEl.textContent = reply?.error || 'No se pudo conectar con YtDownload Pro.';
@@ -382,20 +500,73 @@
     });
   }
 
+  function displayToast(message, isError = false) {
+    if (!IS_TOP_FRAME) return;
+    ensureShadowUi();
+    toastEl.textContent = message;
+    toastEl.classList.toggle('err', Boolean(isError));
+    toastEl.classList.add('show');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toastEl?.classList.remove('show');
+    }, 3200);
+  }
+
+  function isGenericName(rawName) {
+    const text = String(rawName || '').trim();
+    if (!text || /^https?:\/\//i.test(text)) return true;
+    const stem = text
+      .replace(/\.(m3u8|mpd|mp4|mkv|webm|mov|m4v|flv|mp3|m4a|aac|flac|ogg|opus|wav|ts|m4s)$/i, '')
+      .trim()
+      .toLowerCase();
+    if (!stem || stem.length <= 2) return true;
+    return /^(master|index|playlist|manifest|chunklist|prog_index|stream|video|audio|media|player|embed|playback|videoplayback|hls|dash|live|feed|download|file|untitled|source|main|watch|video player)$/i.test(
+      stem
+    ) ||
+      /^(chunklist|prog_index|playlist|manifest|index|master|stream|video|audio|seg|segment|chunk|part|frag|init)[_-][a-z0-9]{1,14}$/i.test(
+        stem
+      ) ||
+      /^\d{3,4}p?(_\d+k.*)?$/i.test(stem) ||
+      /^\d+$/.test(stem) ||
+      /^[a-f0-9]{16,}$/i.test(stem);
+  }
+
+  function getBestPageTitle() {
+    const ogTitle = document.querySelector('meta[property="og:title"]')?.getAttribute('content') || '';
+    const metaTitle = document.querySelector('meta[name="title"]')?.getAttribute('content') || '';
+    const candidates = IS_TOP_FRAME ? [document.title, ogTitle, metaTitle] : [ogTitle, metaTitle, document.title];
+    for (const c of candidates) {
+      const cleaned = String(c || '').replace(/\s+/g, ' ').trim();
+      if (cleaned && !isGenericName(cleaned)) {
+        return cleaned;
+      }
+    }
+    return '';
+  }
+
   function pickPrimaryItem() {
-    if (detectedItems.length > 0) return detectedItems[0];
+    const pageTitle = getBestPageTitle();
     if (activeMediaEl?.el?.currentSrc && !activeMediaEl.el.currentSrc.startsWith('blob:')) {
+      const src = activeMediaEl.el.currentSrc;
+      const fallback = pageTitle || src;
       return {
-        url: activeMediaEl.el.currentSrc,
-        title: document.title || 'Media',
+        url: src,
+        title: fallback,
         mediaType: activeMediaEl.kind,
         isDirectStream: true,
         referer: location.href,
       };
     }
+    if (detectedItems.length > 0) {
+      const first = detectedItems[0];
+      if (pageTitle && isGenericName(first.title)) {
+        return { ...first, title: pageTitle };
+      }
+      return first;
+    }
     return {
       url: location.href,
-      title: document.title || location.href,
+      title: pageTitle || document.title || location.href,
       mediaType: activeMediaEl?.kind || 'video',
       isDirectStream: false,
       referer: location.href,
@@ -406,20 +577,25 @@
     rafPending = false;
     if (!wrapperEl) return;
 
-    if (!floatingEnabled || dismissedForUrl === location.href || document.fullscreenElement) {
+    if (!floatingEnabled || isHostMuted() || dismissedForUrl === location.href || document.fullscreenElement) {
       wrapperEl.classList.remove('visible');
       return;
     }
 
     const found = findBestMediaElement();
     activeMediaEl = found;
+    syncObservedVideo(found?.kind === 'video' ? found.el : null);
+
+    // Sub-frames only show floating button when an actual visible video/playing audio lives inside that frame
+    if (!IS_TOP_FRAME && !found) {
+      wrapperEl.classList.remove('visible');
+      return;
+    }
 
     if (!found && detectedItems.length === 0) {
       wrapperEl.classList.remove('visible');
       return;
     }
-
-    wrapperEl.classList.add('visible');
 
     if (found && found.kind === 'video') {
       const rect = found.el.getBoundingClientRect();
@@ -429,6 +605,7 @@
         rect.bottom > 40 &&
         rect.top < window.innerHeight - 20;
       if (inView) {
+        wrapperEl.classList.add('visible');
         const right = Math.max(12, window.innerWidth - rect.right + 12);
         const top = Math.max(12, rect.top + 12);
         wrapperEl.style.top = `${top}px`;
@@ -436,9 +613,13 @@
         wrapperEl.style.bottom = 'auto';
         return;
       }
+      if (!IS_TOP_FRAME) {
+        wrapperEl.classList.remove('visible');
+        return;
+      }
     }
 
-    // Audio-only or scrolled player fallback: bottom-right subtle dock
+    wrapperEl.classList.add('visible');
     wrapperEl.style.top = 'auto';
     wrapperEl.style.bottom = '18px';
     wrapperEl.style.right = '18px';
@@ -477,15 +658,21 @@
     ensureShadowUi();
 
     try {
-      const stored = await ext.storage.local.get({ floatingButtonEnabled: true });
+      const stored = await ext.storage.local.get({
+        floatingButtonEnabled: true,
+        ignoredDomains: [],
+      });
       floatingEnabled = stored.floatingButtonEnabled !== false;
+      ignoredDomains = Array.isArray(stored.ignoredDomains) ? stored.ignoredDomains : [];
     } catch {
       floatingEnabled = true;
     }
 
     attachMediaListeners(document);
-    const initial = await sendRuntime({ type: 'GET_TAB_MEDIA' });
-    if (initial?.items) detectedItems = initial.items;
+    if (IS_TOP_FRAME) {
+      const initial = await sendRuntime({ type: 'GET_TAB_MEDIA' });
+      if (initial?.items) detectedItems = initial.items;
+    }
 
     const currentBest = findBestMediaElement();
     if (currentBest) notifyDomMedia(currentBest.el);
@@ -523,14 +710,22 @@
       if (message?.type === 'MEDIA_LIST_UPDATED') {
         detectedItems = Array.isArray(message.items) ? message.items : [];
         scheduleUpdate();
+      } else if (message?.type === 'SHOW_TOAST') {
+        displayToast(message.message || '', Boolean(message.isError));
       }
     });
 
     ext.storage.onChanged.addListener((changes, areaName) => {
-      if (areaName === 'local' && changes.floatingButtonEnabled) {
+      if (areaName !== 'local') return;
+      if (changes.floatingButtonEnabled) {
         floatingEnabled = changes.floatingButtonEnabled.newValue !== false;
-        scheduleUpdate();
       }
+      if (changes.ignoredDomains) {
+        ignoredDomains = Array.isArray(changes.ignoredDomains.newValue)
+          ? changes.ignoredDomains.newValue
+          : [];
+      }
+      scheduleUpdate();
     });
   }
 

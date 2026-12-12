@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import http.cookiejar
+import ipaddress
 import os
 from pathlib import Path
 import shutil
@@ -10,12 +12,14 @@ from typing import Callable, Optional
 import urllib.parse
 
 import yt_dlp
+from yt_dlp.cookies import LenientSimpleCookie
 from yt_dlp.networking import Request
 from yt_dlp.utils import DownloadCancelled, determine_protocol
 
-from app.config import AUDIO_FORMATS, VIDEO_FORMATS
+from app.config import AUDIO_FORMATS, AUDIO_QUALITIES, VIDEO_FORMATS
 from app.engine.segmented_http import SegmentedHttpFD
 from app.models import DownloadRequest
+from app.utils.formatting import pick_preferred_resource_title, resolve_collision_path, sanitize_filename
 
 
 def build_js_runtimes() -> dict[str, dict]:
@@ -81,12 +85,13 @@ def resolve_googlevideo_url(
     url: str,
     headers: Optional[dict] = None,
     abort_check: Optional[Callable[[], bool]] = None,
+    force_failover: bool = False,
 ) -> str:
     """Return a reachable googlevideo.com mirror URL when the primary CDN edge times out."""
     parsed = urllib.parse.urlparse(url)
     if not parsed.netloc.endswith(".googlevideo.com"):
         return url
-    if _is_host_reachable(parsed.netloc, timeout=2.0):
+    if not force_failover and _is_host_reachable(parsed.netloc, timeout=2.0):
         return url
 
     probe_headers = dict(headers or {})
@@ -110,6 +115,99 @@ def resolve_googlevideo_url(
     return url
 
 
+def _extract_cookie_header(headers: Optional[dict]) -> tuple[dict[str, str], str]:
+    """Return a copy of HTTP headers without Cookie plus the extracted Cookie string."""
+    clean: dict[str, str] = {}
+    cookie_parts: list[str] = []
+    for k, v in (headers or {}).items():
+        if str(k).lower() == "cookie":
+            val = str(v or "").strip()
+            if val:
+                cookie_parts.append(val)
+        else:
+            clean[str(k)] = str(v)
+    return clean, "; ".join(cookie_parts)
+
+
+def _apply_request_headers(opts: dict, request: DownloadRequest) -> dict[str, str]:
+    """Populate clean HTTP headers on opts and move any Cookie header into _scoped_cookies."""
+    clean_headers, cookie_header = _extract_cookie_header(request.http_headers)
+    if clean_headers:
+        opts["http_headers"] = clean_headers
+    if cookie_header:
+        scope_urls = [request.url]
+        referer = clean_headers.get("Referer")
+        if referer:
+            scope_urls.append(referer)
+        opts["_scoped_cookies"] = {"cookie_header": cookie_header, "urls": scope_urls}
+    return clean_headers
+
+
+def _cookie_domains_from_urls(urls: list[str]) -> list[tuple[str, bool]]:
+    """Derive safe domain-scoped cookie targets from request/referer URLs."""
+    seen: set[str] = set()
+    targets: list[tuple[str, bool]] = []
+    for raw_url in urls:
+        if not raw_url:
+            continue
+        parsed = urllib.parse.urlparse(raw_url)
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if not host:
+            continue
+        is_https = parsed.scheme.lower() == "https"
+        try:
+            ipaddress.ip_address(host)
+            candidates = [host]
+        except ValueError:
+            candidates = [f".{host}"]
+            if host.startswith("www.") and len(host.split(".")) >= 3:
+                candidates.append(f".{host[4:]}")
+        for dom in candidates:
+            if dom not in seen:
+                seen.add(dom)
+                targets.append((dom, is_https))
+    return targets
+
+
+def _apply_cookie_header_to_jar(
+    ydl: yt_dlp.YoutubeDL,
+    cookie_header: str,
+    urls: list[str],
+) -> None:
+    """Populate ydl.cookiejar directly so yt-dlp avoids unscoped header warnings."""
+    if not cookie_header:
+        return
+    domains = _cookie_domains_from_urls(urls)
+    if not domains:
+        return
+    parsed_cookies = LenientSimpleCookie(cookie_header)
+    for cookie in parsed_cookies.values():
+        if not cookie.key:
+            continue
+        for dom, is_https in domains:
+            secure = is_https or cookie.key.startswith(("__Secure-", "__Host-"))
+            ydl.cookiejar.set_cookie(
+                http.cookiejar.Cookie(
+                    version=0,
+                    name=cookie.key,
+                    value=cookie.value,
+                    port=None,
+                    port_specified=False,
+                    domain=dom,
+                    domain_specified=True,
+                    domain_initial_dot=dom.startswith("."),
+                    path="/",
+                    path_specified=True,
+                    secure=secure,
+                    expires=None,
+                    discard=True,
+                    comment=None,
+                    comment_url=None,
+                    rest={},
+                )
+            )
+
+
 class SmartYoutubeDL(yt_dlp.YoutubeDL):
     """YoutubeDL subclass that routes direct HTTP streams through SegmentedHttpFD."""
 
@@ -122,7 +220,15 @@ class SmartYoutubeDL(yt_dlp.YoutubeDL):
     ) -> None:
         self._abort_check = abort_check
         self._keep_part_on_abort = keep_part_on_abort
-        super().__init__(params=params, auto_init=auto_init)
+        clean_params = dict(params or {})
+        scoped_cookies = clean_params.pop("_scoped_cookies", None)
+        super().__init__(params=clean_params, auto_init=auto_init)
+        if isinstance(scoped_cookies, dict):
+            _apply_cookie_header_to_jar(
+                self,
+                str(scoped_cookies.get("cookie_header") or ""),
+                list(scoped_cookies.get("urls") or []),
+            )
 
     def dl(self, name, info, subtitle=False, test=False):
         if self._abort_check and self._abort_check():
@@ -158,6 +264,13 @@ class SmartYoutubeDL(yt_dlp.YoutubeDL):
             self.params,
             abort_check=self._abort_check,
             keep_part_on_abort=self._keep_part_on_abort,
+            failover_resolver=lambda failing_url, hdrs: resolve_googlevideo_url(
+                self,
+                failing_url,
+                hdrs,
+                abort_check=self._abort_check,
+                force_failover=True,
+            ),
         )
         for ph in self._progress_hooks:
             fd.add_progress_hook(ph)
@@ -185,9 +298,11 @@ def build_ydl_opts(
         "no_warnings": True,
         "noprogress": True,
         "continuedl": True,
+        "overwrites": request.collision_policy == "overwrite",
         "socket_timeout": 8,
         "retries": 5,
         "fragment_retries": 5,
+        "extractor_retries": 2,
         "concurrent_fragment_downloads": segments,
         "segmented_connections": segments,
         "js_runtimes": build_js_runtimes(),
@@ -196,8 +311,7 @@ def build_ydl_opts(
     if request.speed_limit_kbps and request.speed_limit_kbps > 0:
         opts["ratelimit"] = int(request.speed_limit_kbps) * 1024
 
-    if request.http_headers:
-        opts["http_headers"] = dict(request.http_headers)
+    _apply_request_headers(opts, request)
 
     if progress_hook is not None:
         opts["progress_hooks"] = [progress_hook]
@@ -210,13 +324,16 @@ def build_ydl_opts(
         if fmt not in AUDIO_FORMATS:
             raise ValueError(f"Formato de audio no soportado: {request.output_format}")
         opts["format"] = "bestaudio/best"
-        postprocessors.append(
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": fmt,
-                "preferredquality": "192",
-            }
-        )
+        audio_q = (request.audio_quality or "192").strip()
+        if audio_q != "Original":
+            q_val = audio_q if audio_q in AUDIO_QUALITIES else "192"
+            postprocessors.append(
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": fmt,
+                    "preferredquality": q_val,
+                }
+            )
     elif fmt in VIDEO_FORMATS:
         h = _quality_filter(request.quality)
         if fmt == "mp4":
@@ -229,6 +346,11 @@ def build_ydl_opts(
     else:
         raise ValueError(f"Formato no soportado: {request.output_format}")
 
+    if request.sponsorblock_remove:
+        cats = {"sponsor", "selfpromo"}
+        postprocessors.append({"key": "SponsorBlock", "categories": cats, "when": "after_filter"})
+        postprocessors.append({"key": "ModifyChapters", "remove_sponsor_segments": cats})
+
     if request.download_subtitles:
         opts["writesubtitles"] = True
         opts["writeautomaticsub"] = True
@@ -236,7 +358,7 @@ def build_ydl_opts(
         if fmt in {"mp4", "mkv", "webm"}:
             postprocessors.append({"key": "FFmpegEmbedSubtitle"})
 
-    if request.embed_thumbnail and fmt in {"mp4", "mkv", "mp3", "m4a", "flac", "opus"}:
+    if request.embed_thumbnail and (request.media_type != "audio" or request.audio_quality != "Original") and fmt in {"mp4", "mkv", "mp3", "m4a", "flac", "opus"}:
         opts["writethumbnail"] = True
         postprocessors.append({"key": "EmbedThumbnail"})
 
@@ -247,6 +369,83 @@ def build_ydl_opts(
         opts["postprocessors"] = postprocessors
 
     return opts
+
+
+def is_direct_bypass_eligible(request: DownloadRequest) -> bool:
+    """Return True if a direct URL should bypass yt-dlp page extractors and stream straight via HTTP."""
+    if not request.is_direct_stream:
+        return False
+    path = urllib.parse.urlparse(request.url).path.lower()
+    if path.endswith((".m3u8", ".mpd")):
+        return False
+    # If user explicitly asks to transcode direct video to audio (e.g. mp4 -> mp3), let yt-dlp+FFmpeg handle it
+    if request.media_type == "audio" and not path.endswith(tuple(f".{ext}" for ext in AUDIO_FORMATS)):
+        return False
+    return True
+
+
+def download_direct_http(
+    request: DownloadRequest,
+    title_hint: str = "",
+    abort_check: Optional[Callable[[], bool]] = None,
+    keep_part_on_abort: Optional[Callable[[], bool]] = None,
+    progress_hook: Optional[Callable[[dict], None]] = None,
+) -> tuple[str, int, str]:
+    """Download a direct HTTP/HTTPS stream or file via SegmentedHttpFD without HTML scraping."""
+    dest_dir = Path(request.output_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    url_path = urllib.parse.urlparse(request.url).path
+    url_base = urllib.parse.unquote(os.path.basename(url_path))
+    ext = os.path.splitext(url_base)[1].lstrip(".").lower() or request.output_format.lower() or "bin"
+    raw_stem = os.path.splitext(url_base)[0] if url_base else ""
+    preferred = pick_preferred_resource_title(
+        title_hint,
+        stream_url=request.url,
+        referer_url=(request.http_headers or {}).get("Referer", ""),
+    )
+    stem = sanitize_filename(preferred or raw_stem or "descarga")
+    if stem.lower().endswith(f".{ext}"):
+        stem = stem[: -(len(ext) + 1)]
+
+    target_path, should_dl = resolve_collision_path(dest_dir / f"{stem}.{ext}", request.collision_policy)
+    if not should_dl:
+        size = target_path.stat().st_size if target_path.exists() else 0
+        return str(target_path), size, target_path.stem
+
+    segments = max(1, min(16, int(request.segments or 4)))
+    opts: dict = {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "continuedl": True,
+        "overwrites": request.collision_policy == "overwrite",
+        "socket_timeout": 8,
+        "retries": 5,
+        "segmented_connections": segments,
+    }
+    clean_headers = _apply_request_headers(opts, request)
+    if request.speed_limit_kbps and request.speed_limit_kbps > 0:
+        opts["ratelimit"] = int(request.speed_limit_kbps) * 1024
+
+    with SmartYoutubeDL(
+        opts,
+        abort_check=abort_check,
+        keep_part_on_abort=keep_part_on_abort,
+    ) as ydl:
+        fd = SegmentedHttpFD(
+            ydl,
+            ydl.params,
+            abort_check=abort_check,
+            keep_part_on_abort=keep_part_on_abort,
+        )
+        if progress_hook is not None:
+            fd.add_progress_hook(progress_hook)
+        info = {"url": request.url, "http_headers": clean_headers}
+        fd.download(str(target_path), info)
+
+    size = target_path.stat().st_size if target_path.exists() else 0
+    return str(target_path), size, target_path.stem
 
 
 def resolve_final_filepath(ydl: yt_dlp.YoutubeDL, info_dict: dict, request: DownloadRequest) -> Optional[str]:

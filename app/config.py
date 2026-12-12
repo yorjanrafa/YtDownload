@@ -12,6 +12,8 @@ THUMBNAIL_CACHE_DIR = DATA_DIR / "thumbnails"
 VIDEO_FORMATS = ("mp4", "mkv", "webm")
 AUDIO_FORMATS = ("mp3", "m4a", "flac", "opus", "wav")
 VIDEO_QUALITIES = ("Mejor", "2160p", "1440p", "1080p", "720p", "480p", "360p")
+AUDIO_QUALITIES = ("Original", "320", "256", "192", "128")
+COLLISION_POLICIES = ("auto_rename", "overwrite", "skip")
 
 SEGMENT_COUNTS = (1, 2, 4, 8, 16)
 MAX_CONCURRENT_OPTIONS = (1, 2, 3, 4)

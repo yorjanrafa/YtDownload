@@ -1,6 +1,7 @@
 /**
  * Manifest V3 service worker: sniffs media requests, tracks per-tab items in storage,
- * updates the badge, and bridges downloads to YtDownload Pro (local HTTP + Native Messaging).
+ * handles context menus + optional browser download interception, passes session cookies
+ * securely in memory, and bridges to YtDownload Pro (local HTTP + Native Messaging).
  */
 
 import {
@@ -13,12 +14,20 @@ import {
   sessionRemove,
   sessionSet,
 } from '../shared/compat.js';
-import { classifyNetworkMedia, detectPlatform } from '../shared/media-rules.js';
+import {
+  classifyNetworkMedia,
+  detectPlatform,
+  extractFilename,
+  getUrlExtension,
+  isGenericMediaName,
+  shouldInterceptBrowserDownload,
+} from '../shared/media-rules.js';
 
 const BRIDGE_HOST = '127.0.0.1';
 const BRIDGE_PORTS = [45871, 45872, 45873, 45874, 45875];
 const NATIVE_HOST_NAME = 'com.ytdownload.pro.host';
 const MAX_ITEMS_PER_TAB = 15;
+const CONTEXT_MENU_ID = 'ytdownload-pro-download';
 
 function tabKey(tabId) {
   return `tabMedia_${tabId}`;
@@ -65,6 +74,27 @@ async function upsertTabItem(tabId, item) {
   return updated;
 }
 
+async function upgradeTabItemTitles(tabId, rawTitle) {
+  const cleanTitle = String(rawTitle || '').replace(/\s+/g, ' ').trim();
+  if (!Number.isInteger(tabId) || tabId < 0 || !cleanTitle || isGenericMediaName(cleanTitle)) {
+    return;
+  }
+  const existing = await getTabItems(tabId);
+  if (existing.length === 0) return;
+  let changed = false;
+  const updated = existing.map((item) => {
+    if (item.streamKind === 'platform') return item;
+    if (!item.title || item.title === item.url || isGenericMediaName(item.title)) {
+      changed = true;
+      return { ...item, title: cleanTitle };
+    }
+    return item;
+  });
+  if (changed) {
+    await saveTabItems(tabId, updated);
+  }
+}
+
 function makePlatformItem(tab) {
   const platform = detectPlatform(tab.url);
   if (!platform) return null;
@@ -93,7 +123,32 @@ async function refreshPlatformItemForTab(tab) {
   await upsertTabItem(tab.id, item);
 }
 
-// --- Bridge communication (Hybrid: fast local HTTP -> Native Messaging auto-launch fallback) ---
+// --- Session cookie extraction (in-memory only) ---
+
+async function collectCookiesHeader(targetUrl, refererUrl = '') {
+  if (!ext.cookies?.getAll) return '';
+  const { sendCookies = true } = await localGet({ sendCookies: true });
+  if (!sendCookies) return '';
+
+  const cookieMap = new Map();
+  for (const url of [refererUrl, targetUrl]) {
+    if (!url || (!url.startsWith('http://') && !url.startsWith('https://'))) continue;
+    try {
+      const list = await ext.cookies.getAll({ url });
+      for (const c of list || []) {
+        if (c?.name) cookieMap.set(c.name, c.value || '');
+      }
+    } catch {
+      // Ignore permission or URL parse issues
+    }
+  }
+  if (cookieMap.size === 0) return '';
+  return Array.from(cookieMap.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
+// --- Bridge communication ---
 
 async function findLocalPort() {
   const { lastBridgePort } = await sessionGet({ lastBridgePort: null });
@@ -145,7 +200,6 @@ async function getBridgeStatusAndDefaults() {
     };
   }
 
-  // Fallback to Native Messaging so popup gets defaults and knows whether auto-launch works
   try {
     const ping = await sendNativeMessageCompat(NATIVE_HOST_NAME, { action: 'ping' });
     const defRes = await sendNativeMessageCompat(NATIVE_HOST_NAME, { action: 'get_defaults' });
@@ -166,7 +220,27 @@ async function getBridgeStatusAndDefaults() {
   }
 }
 
-async function enqueueDownload(payload) {
+async function focusAppWindow() {
+  const found = await findLocalPort();
+  if (found) {
+    const resp = await fetch(`http://${BRIDGE_HOST}:${found.port}/api/focus`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    return { ok: resp.ok, launched: false };
+  }
+  const nativeRes = await sendNativeMessageCompat(NATIVE_HOST_NAME, { action: 'ensure_app' });
+  return { ok: Boolean(nativeRes?.ok), launched: Boolean(nativeRes?.launched) };
+}
+
+async function enqueueDownload(rawPayload) {
+  const payload = { ...rawPayload };
+  if (!payload.cookies && payload.url) {
+    const cookieHdr = await collectCookiesHeader(payload.url, payload.referer || '');
+    if (cookieHdr) payload.cookies = cookieHdr;
+  }
+
   const found = await findLocalPort();
   if (found) {
     const resp = await fetch(`http://${BRIDGE_HOST}:${found.port}/api/enqueue`, {
@@ -181,7 +255,6 @@ async function enqueueDownload(payload) {
     return { ...data, launched: false };
   }
 
-  // App is closed: use Native Messaging to auto-launch YtDownload Pro and enqueue
   const nativeRes = await sendNativeMessageCompat(NATIVE_HOST_NAME, {
     action: 'enqueue',
     payload,
@@ -197,13 +270,115 @@ async function enqueueDownload(payload) {
   return nativeRes;
 }
 
+async function showTabToast(tabId, message, isError = false) {
+  if (!Number.isInteger(tabId) || tabId < 0) return;
+  await sendTabMessageSafe(tabId, { type: 'SHOW_TOAST', message, isError });
+}
+
 // --- Top-level synchronous MV3 listeners ---
 
 ext.runtime.onInstalled.addListener(async () => {
-  const current = await localGet({ floatingButtonEnabled: true });
-  if (typeof current.floatingButtonEnabled !== 'boolean') {
-    await localSet({ floatingButtonEnabled: true });
+  const defaults = await localGet({
+    floatingButtonEnabled: true,
+    sendCookies: true,
+    interceptDownloads: false,
+    ignoredDomains: [],
+  });
+  await localSet(defaults);
+
+  try {
+    ext.contextMenus.removeAll(() => {
+      ext.contextMenus.create({
+        id: CONTEXT_MENU_ID,
+        title: 'Descargar con YtDownload Pro',
+        contexts: ['link', 'video', 'audio', 'page'],
+      });
+    });
+  } catch {
+    // Ignore if unavailable
   }
+});
+
+ext.contextMenus.onClicked.addListener((info, tab) => {
+  (async () => {
+    const targetUrl = info.srcUrl || info.linkUrl || info.pageUrl || tab?.url;
+    if (!targetUrl) return;
+    const isDirect = Boolean(info.srcUrl || (info.linkUrl && getUrlExtension(info.linkUrl)));
+    try {
+      const status = await getBridgeStatusAndDefaults();
+      const def = status.defaults || {};
+      const urlTitle = extractFilename(targetUrl, '', '');
+      const cleanTabTitle = String(tab?.title || '').trim();
+      const resolvedTitle =
+        cleanTabTitle && (!urlTitle || isGenericMediaName(urlTitle))
+          ? cleanTabTitle
+          : (urlTitle || cleanTabTitle || targetUrl);
+      const res = await enqueueDownload({
+        url: targetUrl,
+        title: resolvedTitle,
+        media_type: info.mediaType === 'audio' ? 'audio' : (def.media_type || 'video'),
+        output_format: info.mediaType === 'audio' ? 'mp3' : (def.output_format || 'mp4'),
+        quality: def.quality || 'Mejor',
+        segments: def.segments || 4,
+        is_direct_stream: isDirect,
+        referer: tab?.url || info.pageUrl || '',
+        user_agent: navigator.userAgent,
+      });
+      await showTabToast(
+        tab?.id,
+        res.launched ? 'YtDownload Pro iniciada y descarga encolada.' : 'Enviado a YtDownload Pro.'
+      );
+    } catch (err) {
+      await showTabToast(tab?.id, err?.message || 'Error al enviar a YtDownload Pro.', true);
+    }
+  })();
+});
+
+ext.downloads.onCreated.addListener((downloadItem) => {
+  (async () => {
+    const { interceptDownloads = false } = await localGet({ interceptDownloads: false });
+    if (!interceptDownloads) return;
+
+    const url = downloadItem.finalUrl || downloadItem.url;
+    if (
+      !shouldInterceptBrowserDownload({
+        url,
+        filename: downloadItem.filename || '',
+        mime: downloadItem.mime || '',
+        fileSize: downloadItem.fileSize || downloadItem.totalBytes || 0,
+      })
+    ) {
+      return;
+    }
+
+    try {
+      await ext.downloads.cancel(downloadItem.id);
+      await ext.downloads.erase({ id: downloadItem.id });
+    } catch {
+      // Download may finish too fast to cancel
+    }
+
+    try {
+      const status = await getBridgeStatusAndDefaults();
+      const def = status.defaults || {};
+      const extFromUrl = getUrlExtension(url);
+      await enqueueDownload({
+        url,
+        title: extractFilename(url, '', downloadItem.filename || 'descarga'),
+        media_type: (downloadItem.mime || '').startsWith('audio/') ? 'audio' : 'video',
+        output_format: extFromUrl || def.output_format || 'mp4',
+        quality: def.quality || 'Mejor',
+        segments: def.segments || 8,
+        is_direct_stream: true,
+        referer: downloadItem.referrer || '',
+        user_agent: navigator.userAgent,
+      });
+      const [activeTab] = await ext.tabs.query({ active: true, currentWindow: true });
+      await showTabToast(activeTab?.id, 'Descarga acelerada enviada a YtDownload Pro.');
+    } catch {
+      // Ignore if bridge unavailable
+    }
+  })();
 });
 
 ext.webRequest.onHeadersReceived.addListener(
@@ -250,7 +425,6 @@ ext.webRequest.onHeadersReceived.addListener(
 ext.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   (async () => {
     if (changeInfo.url) {
-      // Clear stale sniffed streams on page navigation while keeping fresh platform match
       const lastKey = `tabLastUrl_${tabId}`;
       const prev = await sessionGet({ [lastKey]: '' });
       if (prev[lastKey] !== changeInfo.url) {
@@ -261,6 +435,9 @@ ext.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     }
     if (tab?.url && (changeInfo.status === 'complete' || changeInfo.title || changeInfo.url)) {
       await refreshPlatformItemForTab(tab);
+      if (changeInfo.title) {
+        await upgradeTabItemTitles(tabId, changeInfo.title);
+      }
     }
   })();
 });
@@ -364,15 +541,54 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({ ok: true, ...status });
           break;
         }
+        case 'FOCUS_APP': {
+          const res = await focusAppWindow();
+          sendResponse(res);
+          break;
+        }
         case 'ENQUEUE_MEDIA': {
-          const result = await enqueueDownload(message.payload || {});
+          const payload = { ...(message.payload || {}) };
+          const tabTitle = String(sender.tab?.title || '').replace(/\s+/g, ' ').trim();
+          if (
+            tabTitle &&
+            !isGenericMediaName(tabTitle) &&
+            (!payload.title || payload.title === payload.url || isGenericMediaName(payload.title))
+          ) {
+            payload.title = tabTitle;
+          }
+          const result = await enqueueDownload(payload);
           sendResponse(result);
           break;
         }
-        case 'SET_FLOATING_PREF': {
-          const enabled = Boolean(message.enabled);
-          await localSet({ floatingButtonEnabled: enabled });
-          sendResponse({ ok: true, enabled });
+        case 'IGNORE_DOMAIN': {
+          const domain = String(message.domain || '').toLowerCase().trim();
+          const { ignoredDomains = [] } = await localGet({ ignoredDomains: [] });
+          if (domain && !ignoredDomains.includes(domain)) {
+            await localSet({ ignoredDomains: [...ignoredDomains, domain] });
+          }
+          sendResponse({ ok: true });
+          break;
+        }
+        case 'UNIGNORE_DOMAIN': {
+          const domain = String(message.domain || '').toLowerCase().trim();
+          const { ignoredDomains = [] } = await localGet({ ignoredDomains: [] });
+          await localSet({ ignoredDomains: ignoredDomains.filter((d) => d !== domain) });
+          sendResponse({ ok: true });
+          break;
+        }
+        case 'SET_PREFS': {
+          const updates = {};
+          if (typeof message.floatingButtonEnabled === 'boolean') {
+            updates.floatingButtonEnabled = message.floatingButtonEnabled;
+          }
+          if (typeof message.sendCookies === 'boolean') {
+            updates.sendCookies = message.sendCookies;
+          }
+          if (typeof message.interceptDownloads === 'boolean') {
+            updates.interceptDownloads = message.interceptDownloads;
+          }
+          await localSet(updates);
+          sendResponse({ ok: true, ...updates });
           break;
         }
         default:

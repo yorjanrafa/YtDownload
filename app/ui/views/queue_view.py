@@ -10,6 +10,7 @@ from app.config import MAX_CONCURRENT_OPTIONS
 from app.engine.queue_manager import QueueManager
 from app.models import DownloadJob
 from app.ui import theme
+from app.ui.components.error_dialog import show_error_detail_dialog
 from app.ui.components.queue_card import QueueCard
 from app.utils.system import open_file, open_in_folder
 
@@ -179,6 +180,9 @@ class QueueView(ctk.CTkFrame):
                     on_move_down=lambda jid: self.queue_manager.move_priority(jid, -1),
                     on_open_file=self._open_file,
                     on_open_folder=self._open_folder,
+                    on_show_error=lambda j: show_error_detail_dialog(
+                        self.winfo_toplevel(), j.title, j.error_message or ""
+                    ),
                 )
                 self._cards[job.id] = card
             else:

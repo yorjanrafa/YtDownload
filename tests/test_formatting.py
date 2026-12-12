@@ -7,8 +7,11 @@ from app.utils.formatting import (
     format_duration,
     format_eta,
     format_speed,
+    is_generic_media_title,
     is_valid_url,
     parse_speed_limit_kbps,
+    pick_preferred_resource_title,
+    resolve_collision_path,
     sanitize_filename,
 )
 from app.utils.system import check_runtime_tools, open_file, open_in_folder
@@ -60,4 +63,42 @@ def test_system_missing_paths(tmp_path: Path):
     assert tools["node"]["available"]
     assert tools["yt-dlp"]["available"]
     assert tools["Pillow"]["available"]
+
+
+def test_collision_policies(tmp_path: Path):
+    base = tmp_path / "video.mp4"
+    p, go = resolve_collision_path(base, "auto_rename")
+    assert p == base and go is True
+
+    base.write_bytes(b"existing")
+    p_ren, go_ren = resolve_collision_path(base, "auto_rename")
+    assert p_ren == tmp_path / "video (1).mp4" and go_ren is True
+
+    p_ov, go_ov = resolve_collision_path(base, "overwrite")
+    assert p_ov == base and go_ov is True
+
+    p_sk, go_sk = resolve_collision_path(base, "skip")
+    assert p_sk == base and go_sk is False
+
+
+def test_generic_title_detection_and_resolution():
+    assert is_generic_media_title("master")
+    assert is_generic_media_title("master.m3u8")
+    assert is_generic_media_title("240P_1000K_440831301.mp4")
+    assert is_generic_media_title("https://cdn.example.com/hls/master.m3u8")
+    assert not is_generic_media_title("Mi Video Favorito")
+
+    # Keeps human title
+    assert pick_preferred_resource_title("Mi Video Favorito", "https://cdn.example.com/master.m3u8") == "Mi Video Favorito"
+    # Upgrades generic master.m3u8 from referer slug
+    assert (
+        pick_preferred_resource_title(
+            "master.m3u8",
+            "https://hv-h.example.com/hls/videos/440831301/master.m3u8",
+            "https://example.com/watch/awesome-live-concert-2026",
+        )
+        == "awesome live concert 2026"
+    )
+    # Returns None when neither candidate nor URLs yield a real name
+    assert pick_preferred_resource_title("master.m3u8", "https://cdn.example.com/12345/master.m3u8") is None
 

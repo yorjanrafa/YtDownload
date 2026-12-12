@@ -80,6 +80,7 @@ def analyze_url(url: str) -> VideoMetadata:
         "quiet": True,
         "no_warnings": True,
         "socket_timeout": 8,
+        "extractor_retries": 2,
         "extract_flat": "in_playlist",
         "noplaylist": is_watch_with_list,
         "js_runtimes": build_js_runtimes(),

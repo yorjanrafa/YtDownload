@@ -2,22 +2,25 @@
 
 from __future__ import annotations
 
-from typing import Optional
+import shutil
+from typing import Callable, Optional
 
 import customtkinter as ctk
 
 from app.bridge.local_server import LocalBridgeServer
-from app.config import APP_NAME, ensure_runtime_dirs
+from app.config import APP_NAME, PROJECT_ROOT, ensure_runtime_dirs
 from app.engine.queue_manager import QueueManager
 from app.models import AppSettings, DownloadJob
 from app.storage.database import Database
 from app.storage.history_repo import HistoryRepository
 from app.storage.queue_repo import QueueRepository
 from app.ui import theme
+from app.ui.tray_helper import TrayController
 from app.ui.views.download_view import DownloadView
 from app.ui.views.history_view import HistoryView
 from app.ui.views.queue_view import QueueView
 from app.ui.views.settings_view import SettingsView
+from app.utils.formatting import format_bytes, format_speed
 from app.utils.system import open_in_folder
 
 
@@ -51,6 +54,7 @@ class AppWindow(ctk.CTk):
             queue_manager=self.queue_manager,
             get_settings=lambda: self.settings,
             on_focus=self._bring_to_front,
+            on_load_url=self._handle_external_load_url,
         )
         try:
             self.bridge_port: Optional[int] = self.bridge_server.start()
@@ -59,17 +63,32 @@ class AppWindow(ctk.CTk):
 
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=0)
 
         self._nav_buttons: dict[str, ctk.CTkButton] = {}
         self._views: dict[str, ctk.CTkBaseClass] = {}
         self._active_tab = "download"
+        self._quitting = False
+        self._status_poll_id: Optional[str] = None
 
         self._build_sidebar()
         self._build_views()
+        self._build_status_bar()
         self._bind_shortcuts()
+
+        self.tray = TrayController(
+            icon_path=PROJECT_ROOT / "extension" / "icons" / "icon-48.png",
+            on_show=self._bring_to_front,
+            on_pause_all=lambda: self._dispatch_ui(self.queue_manager.pause_all),
+            on_resume_all=lambda: self._dispatch_ui(self.queue_manager.resume_all),
+            on_quit=lambda: self._dispatch_ui(self.force_quit),
+        )
+        self._tray_active = self.tray.start()
 
         self.queue_manager.subscribe(self._on_queue_event)
         self._refresh_sidebar_stats()
+        self._update_status_bar()
+        self._status_poll_id = self.after(1000, self._poll_status_bar)
         self.show_tab("download")
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -86,7 +105,7 @@ class AppWindow(ctk.CTk):
             border_color=theme.BORDER_SUBTLE,
             corner_radius=0,
         )
-        sidebar.grid(row=0, column=0, sticky="nsew")
+        sidebar.grid(row=0, column=0, rowspan=2, sticky="nsew")
         sidebar.grid_propagate(False)
         sidebar.grid_rowconfigure(6, weight=1)
 
@@ -208,6 +227,67 @@ class AppWindow(ctk.CTk):
             "settings": self.settings_view,
         }
 
+    def _build_status_bar(self) -> None:
+        bar = ctk.CTkFrame(
+            self,
+            height=28,
+            fg_color=theme.BG_SIDEBAR,
+            border_width=1,
+            border_color=theme.BORDER_SUBTLE,
+            corner_radius=0,
+        )
+        bar.grid(row=1, column=1, sticky="ew")
+        bar.grid_columnconfigure(0, weight=1)
+        bar.grid_propagate(False)
+
+        self.status_left_label = ctk.CTkLabel(
+            bar,
+            text="Velocidad: 0 B/s",
+            font=theme.font_small(),
+            text_color=theme.TEXT_SECONDARY,
+            anchor="w",
+        )
+        self.status_left_label.grid(row=0, column=0, padx=14, pady=3, sticky="w")
+
+        self.status_right_label = ctk.CTkLabel(
+            bar,
+            text="",
+            font=theme.font_small(),
+            text_color=theme.TEXT_MUTED,
+            anchor="e",
+        )
+        self.status_right_label.grid(row=0, column=1, padx=14, pady=3, sticky="e")
+
+    def _poll_status_bar(self) -> None:
+        if self._quitting:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+            if self.winfo_viewable():
+                self._update_status_bar()
+            self._status_poll_id = self.after(1000, self._poll_status_bar)
+        except Exception:
+            pass
+
+    def _update_status_bar(self) -> None:
+        speed = self.queue_manager.total_active_speed_bps()
+        active = self.queue_manager.active_count()
+        pending = self.queue_manager.pending_or_active_count()
+        speed_txt = format_speed(speed) if speed > 0 else "0 B/s"
+        self.status_left_label.configure(
+            text=f"Velocidad global: {speed_txt}  ·  Activas: {active}  ·  En cola: {pending}"
+        )
+
+        try:
+            free_bytes = shutil.disk_usage(self.settings.output_dir).free
+            disk_txt = f"Espacio libre: {format_bytes(free_bytes)}"
+        except OSError:
+            disk_txt = "Espacio libre: —"
+
+        bridge_txt = f"Puerto :{self.bridge_port}" if self.bridge_port else "Sin puente"
+        self.status_right_label.configure(text=f"{bridge_txt}  ·  {disk_txt}")
+
     def _bind_shortcuts(self) -> None:
         self.bind("<Control-Key-1>", lambda _e: self.show_tab("download"))
         self.bind("<Control-Key-2>", lambda _e: self.show_tab("queue"))
@@ -284,6 +364,21 @@ class AppWindow(ctk.CTk):
         ctk.set_appearance_mode(new_settings.theme_mode)
         self.after(50, self.queue_view.redraw_theme)
 
+    def _dispatch_ui(self, fn: Callable[[], None]) -> None:
+        try:
+            if self.winfo_exists():
+                self.after(0, fn)
+        except Exception:
+            pass
+
+    def _handle_external_load_url(self, url: str) -> None:
+        def _load():
+            self.show_tab("download")
+            self.download_view.load_url_and_analyze(url)
+            self._bring_to_front()
+
+        self._dispatch_ui(_load)
+
     def _bring_to_front(self) -> None:
         def _raise():
             try:
@@ -293,13 +388,28 @@ class AppWindow(ctk.CTk):
             except Exception:
                 pass
 
-        try:
-            if self.winfo_exists():
-                self.after(0, _raise)
-        except Exception:
-            pass
+        self._dispatch_ui(_raise)
 
     def _on_close(self) -> None:
+        if not self._quitting and self.settings.minimize_to_tray and self._tray_active and self.tray.available:
+            self.withdraw()
+            return
+        self.force_quit()
+
+    def force_quit(self) -> None:
+        if self._quitting:
+            return
+        self._quitting = True
+        if self._status_poll_id is not None:
+            try:
+                self.after_cancel(self._status_poll_id)
+            except Exception:
+                pass
+            self._status_poll_id = None
+        try:
+            self.tray.stop()
+        except Exception:
+            pass
         try:
             self.bridge_server.stop()
         except Exception:
@@ -311,4 +421,7 @@ class AppWindow(ctk.CTk):
                 self.db.close()
             except Exception:
                 pass
-            self.destroy()
+            try:
+                self.destroy()
+            except Exception:
+                pass

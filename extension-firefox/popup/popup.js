@@ -1,9 +1,9 @@
 /**
- * Extension popup logic: fetches detected tab media, syncs defaults with YtDownload Pro,
- * renders clean selectable cards, and dispatches downloads via Local HTTP or Native Messaging.
+ * Extension popup logic: live media list updates, quick video/audio selector,
+ * copy URL action, muted-domains manager, and desktop focus/enqueue bridge.
  */
 
-import { ext, localGet, localSet } from '../shared/compat.js';
+import { ext, localGet } from '../shared/compat.js';
 import { formatBytes } from '../shared/media-rules.js';
 
 const VIDEO_FORMATS = ['mp4', 'mkv', 'webm'];
@@ -11,6 +11,7 @@ const AUDIO_FORMATS = ['mp3', 'm4a', 'flac', 'opus', 'wav'];
 
 const bridgePill = document.getElementById('bridge-pill');
 const bridgeText = document.getElementById('bridge-text');
+const focusAppBtn = document.getElementById('focus-app-btn');
 const mediaListEl = document.getElementById('media-list');
 const emptyStateEl = document.getElementById('empty-state');
 const selectedBannerEl = document.getElementById('selected-label');
@@ -20,9 +21,16 @@ const formEl = document.getElementById('download-form');
 const typeVideoRadio = document.getElementById('type-video');
 const typeAudioRadio = document.getElementById('type-audio');
 const formatSelect = document.getElementById('format-select');
+const videoQualityField = document.getElementById('video-quality-field');
 const qualitySelect = document.getElementById('quality-select');
+const audioQualityField = document.getElementById('audio-quality-field');
+const audioQualitySelect = document.getElementById('audio-quality-select');
 const segmentsSelect = document.getElementById('segments-select');
 const floatingToggle = document.getElementById('floating-toggle');
+const cookiesToggle = document.getElementById('cookies-toggle');
+const interceptToggle = document.getElementById('intercept-toggle');
+const mutedDomainsWrap = document.getElementById('muted-domains-wrap');
+const mutedDomainsList = document.getElementById('muted-domains-list');
 const enqueueBtn = document.getElementById('enqueue-btn');
 const statusMsgEl = document.getElementById('status-msg');
 
@@ -33,6 +41,7 @@ let appDefaults = {
   media_type: 'video',
   output_format: 'mp4',
   quality: 'Mejor',
+  audio_quality: '192',
   segments: 4,
 };
 
@@ -58,7 +67,9 @@ function syncFormatOptions(preferredFormat = null) {
   } else {
     formatSelect.value = isAudio ? 'mp3' : 'mp4';
   }
-  qualitySelect.disabled = isAudio;
+
+  videoQualityField.hidden = isAudio;
+  audioQualityField.hidden = !isAudio;
 }
 
 function setStatus(text, isError = false) {
@@ -96,6 +107,8 @@ function renderMediaList() {
 
   for (const item of mediaItems) {
     const li = document.createElement('li');
+    li.className = 'media-row';
+
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'media-item';
@@ -135,8 +148,45 @@ function renderMediaList() {
     btn.appendChild(arrow);
     btn.addEventListener('click', () => selectItem(item));
 
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'copy-url-btn';
+    copyBtn.title = 'Copiar enlace';
+    copyBtn.textContent = 'Copiar';
+    copyBtn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(item.url);
+        setStatus('Enlace copiado al portapapeles.');
+      } catch {
+        setStatus('No se pudo copiar el enlace.', true);
+      }
+    });
+
     li.appendChild(btn);
+    li.appendChild(copyBtn);
     mediaListEl.appendChild(li);
+  }
+}
+
+function renderMutedDomains(domains = []) {
+  mutedDomainsList.innerHTML = '';
+  if (!Array.isArray(domains) || domains.length === 0) {
+    mutedDomainsWrap.hidden = true;
+    return;
+  }
+  mutedDomainsWrap.hidden = false;
+  for (const dom of domains) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'muted-chip';
+    chip.textContent = `${dom} ×`;
+    chip.title = `Reactivar botón flotante en ${dom}`;
+    chip.addEventListener('click', async () => {
+      await ext.runtime.sendMessage({ type: 'UNIGNORE_DOMAIN', domain: dom });
+      const { ignoredDomains = [] } = await localGet({ ignoredDomains: [] });
+      renderMutedDomains(ignoredDomains);
+    });
+    mutedDomainsList.appendChild(chip);
   }
 }
 
@@ -145,9 +195,10 @@ async function refreshBridgeStatus() {
   bridgePill.classList.remove('online', 'offline');
   if (res?.appRunning) {
     bridgePill.classList.add('online');
-    bridgeText.textContent = 'App conectada';
+    const active = res.health?.active || 0;
+    bridgeText.textContent = active > 0 ? `Conectada · ${active} act.` : 'Conectada';
   } else if (res?.nativeAvailable) {
-    bridgeText.textContent = 'App lista (auto-inicio)';
+    bridgeText.textContent = 'Lista (auto-inicio)';
   } else {
     bridgePill.classList.add('offline');
     bridgeText.textContent = 'Sin puente nativo';
@@ -157,6 +208,9 @@ async function refreshBridgeStatus() {
     appDefaults = res.defaults;
     if ([...qualitySelect.options].some((o) => o.value === appDefaults.quality)) {
       qualitySelect.value = appDefaults.quality;
+    }
+    if ([...audioQualitySelect.options].some((o) => o.value === String(appDefaults.audio_quality))) {
+      audioQualitySelect.value = String(appDefaults.audio_quality);
     }
     if ([...segmentsSelect.options].some((o) => o.value === String(appDefaults.segments))) {
       segmentsSelect.value = String(appDefaults.segments);
@@ -182,21 +236,64 @@ async function loadActiveTabMedia() {
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
-  const { floatingButtonEnabled = true } = await localGet({ floatingButtonEnabled: true });
-  floatingToggle.checked = floatingButtonEnabled !== false;
+  const prefs = await localGet({
+    floatingButtonEnabled: true,
+    sendCookies: true,
+    interceptDownloads: false,
+    ignoredDomains: [],
+  });
+  floatingToggle.checked = prefs.floatingButtonEnabled !== false;
+  cookiesToggle.checked = prefs.sendCookies !== false;
+  interceptToggle.checked = Boolean(prefs.interceptDownloads);
+  renderMutedDomains(prefs.ignoredDomains);
 
   await refreshBridgeStatus();
   syncFormatOptions(appDefaults.output_format);
   await loadActiveTabMedia();
 });
 
+// Live updates while popup stays open
+ext.runtime.onMessage.addListener((message) => {
+  if (message?.type === 'MEDIA_LIST_UPDATED' && Array.isArray(message.items)) {
+    mediaItems = message.items;
+    if (selectedItem) {
+      const stillExists = mediaItems.find((m) => m.id === selectedItem.id);
+      if (stillExists) {
+        selectedItem = stillExists;
+        renderMediaList();
+        return;
+      }
+    }
+    selectItem(mediaItems[0] || null);
+  }
+});
+
 typeVideoRadio.addEventListener('change', () => syncFormatOptions());
 typeAudioRadio.addEventListener('change', () => syncFormatOptions());
 
 floatingToggle.addEventListener('change', async () => {
-  const enabled = floatingToggle.checked;
-  await localSet({ floatingButtonEnabled: enabled });
-  await ext.runtime.sendMessage({ type: 'SET_FLOATING_PREF', enabled });
+  await ext.runtime.sendMessage({ type: 'SET_PREFS', floatingButtonEnabled: floatingToggle.checked });
+});
+
+cookiesToggle.addEventListener('change', async () => {
+  await ext.runtime.sendMessage({ type: 'SET_PREFS', sendCookies: cookiesToggle.checked });
+});
+
+interceptToggle.addEventListener('change', async () => {
+  await ext.runtime.sendMessage({ type: 'SET_PREFS', interceptDownloads: interceptToggle.checked });
+});
+
+focusAppBtn.addEventListener('click', async () => {
+  focusAppBtn.disabled = true;
+  setStatus('Abriendo YtDownload Pro...');
+  const res = await ext.runtime.sendMessage({ type: 'FOCUS_APP' });
+  focusAppBtn.disabled = false;
+  if (res?.ok) {
+    setStatus('YtDownload Pro al frente.');
+    await refreshBridgeStatus();
+  } else {
+    setStatus('No se pudo abrir YtDownload Pro.', true);
+  }
 });
 
 detectPageBtn.addEventListener('click', async () => {
@@ -226,14 +323,16 @@ formEl.addEventListener('submit', async (event) => {
   setStatus('Enviando a YtDownload Pro...');
 
   try {
+    const mediaType = getSelectedMediaType();
     const reply = await ext.runtime.sendMessage({
       type: 'ENQUEUE_MEDIA',
       payload: {
         url: selectedItem.url,
         title: selectedItem.title || activeTab?.title || selectedItem.url,
-        media_type: getSelectedMediaType(),
+        media_type: mediaType,
         output_format: formatSelect.value,
-        quality: qualitySelect.value,
+        quality: mediaType === 'video' ? qualitySelect.value : 'Mejor',
+        audio_quality: mediaType === 'audio' ? audioQualitySelect.value : (appDefaults.audio_quality || '192'),
         segments: Number(segmentsSelect.value) || 4,
         is_direct_stream: Boolean(selectedItem.isDirectStream),
         referer: selectedItem.referer || activeTab?.url || '',

@@ -8,7 +8,7 @@ from typing import Callable, Optional
 
 import customtkinter as ctk
 
-from app.config import AUDIO_FORMATS, SEGMENT_COUNTS, VIDEO_FORMATS, VIDEO_QUALITIES
+from app.config import AUDIO_FORMATS, AUDIO_QUALITIES, SEGMENT_COUNTS, VIDEO_FORMATS, VIDEO_QUALITIES
 from app.engine.extractor import analyze_url
 from app.engine.queue_manager import QueueManager
 from app.models import AppSettings, DownloadRequest, PlaylistItem, VideoMetadata
@@ -77,6 +77,7 @@ class DownloadView(ctk.CTkScrollableFrame):
         url_card.grid_columnconfigure(0, weight=1)
 
         self.url_var = ctk.StringVar()
+        self.url_var.trace_add("write", self._on_url_changed)
         self.url_entry = ctk.CTkEntry(
             url_card,
             textvariable=self.url_var,
@@ -166,9 +167,14 @@ class DownloadView(ctk.CTkScrollableFrame):
         ctk.CTkLabel(opts_card, text="Formato", font=theme.font_small(bold=True), text_color=theme.TEXT_SECONDARY, anchor="w").grid(
             row=0, column=1, padx=8, pady=(12, 4), sticky="w"
         )
-        ctk.CTkLabel(opts_card, text="Calidad de video", font=theme.font_small(bold=True), text_color=theme.TEXT_SECONDARY, anchor="w").grid(
-            row=0, column=2, padx=(8, 14), pady=(12, 4), sticky="w"
+        self.quality_label = ctk.CTkLabel(
+            opts_card,
+            text="Calidad de video",
+            font=theme.font_small(bold=True),
+            text_color=theme.TEXT_SECONDARY,
+            anchor="w",
         )
+        self.quality_label.grid(row=0, column=2, padx=(8, 14), pady=(12, 4), sticky="w")
 
         self.media_type_var = ctk.StringVar(value="Video")
         self.media_type_seg = ctk.CTkSegmentedButton(
@@ -198,6 +204,14 @@ class DownloadView(ctk.CTkScrollableFrame):
             state="readonly",
         )
         self.quality_combo.grid(row=1, column=2, padx=(8, 14), pady=(0, 12), sticky="ew")
+
+        self.audio_quality_var = ctk.StringVar(value=settings.default_audio_quality)
+        self.audio_quality_combo = ctk.CTkComboBox(
+            opts_card,
+            variable=self.audio_quality_var,
+            values=list(AUDIO_QUALITIES),
+            state="readonly",
+        )
 
         # Row 2: Segment acceleration
         seg_row = ctk.CTkFrame(opts_card, fg_color=theme.BG_ELEVATED, corner_radius=8)
@@ -275,6 +289,16 @@ class DownloadView(ctk.CTkScrollableFrame):
             state="disabled",
         )
         self.sub_lang_combo.grid(row=0, column=3, sticky="w")
+
+        self.sponsorblock_var = ctk.BooleanVar(value=settings.sponsorblock_remove)
+        ctk.CTkCheckBox(
+            extras,
+            text="Omitir patrocinadores / intros (SponsorBlock)",
+            variable=self.sponsorblock_var,
+            font=theme.font_small(),
+            fg_color=theme.ACCENT_PRIMARY,
+            hover_color=theme.ACCENT_HOVER,
+        ).grid(row=1, column=0, columnspan=4, pady=(8, 0), sticky="w")
 
         dir_row = ctk.CTkFrame(opts_card, fg_color="transparent")
         dir_row.grid(row=4, column=0, columnspan=3, padx=14, pady=(0, 14), sticky="ew")
@@ -354,10 +378,26 @@ class DownloadView(ctk.CTkScrollableFrame):
         self._on_media_type_change("Audio" if is_audio else "Video")
         self.format_var.set(settings.default_format)
         self.quality_var.set(settings.default_quality)
+        self.audio_quality_var.set(settings.default_audio_quality)
         self.segments_var.set(f"{settings.default_segments} seg")
         self.embed_thumb_var.set(settings.embed_thumbnail)
         self.embed_meta_var.set(settings.embed_metadata)
+        self.sponsorblock_var.set(settings.sponsorblock_remove)
         self.output_dir_var.set(settings.output_dir)
+
+    def _on_url_changed(self, *_args) -> None:
+        current = self.url_var.get().strip()
+        if self._current_meta is not None and current != self._current_meta.url:
+            self._current_meta = None
+            self.playlist_banner.grid_forget()
+            self._reset_dynamic_options()
+
+    def _reset_dynamic_options(self) -> None:
+        self._quality_map = {q: q for q in VIDEO_QUALITIES}
+        self.quality_combo.configure(values=list(VIDEO_QUALITIES))
+        if self.quality_var.get() not in self._quality_map:
+            self.quality_var.set(self._get_settings().default_quality)
+        self.sub_lang_combo.configure(values=["es", "en", "pt", "fr"])
 
     def load_url_and_analyze(self, url: str) -> None:
         self.url_var.set(url.strip())
@@ -385,6 +425,7 @@ class DownloadView(ctk.CTkScrollableFrame):
         seq = self._analyze_seq
         self._current_meta = None
         self.playlist_banner.grid_forget()
+        self._reset_dynamic_options()
         self.preview_card.show_loading(url)
         self.analyze_btn.configure(state="disabled", text="...")
         self._set_feedback("Analizando enlace...", error=False)
@@ -414,12 +455,14 @@ class DownloadView(ctk.CTkScrollableFrame):
         self._set_feedback("", error=False)
 
         if meta.is_playlist:
+            self._reset_dynamic_options()
             self.playlist_label.configure(
                 text=f"Playlist con {len(meta.playlist_items)} videos lista para seleccionar"
             )
             self.playlist_banner.grid(row=3, column=0, padx=24, pady=(0, 12), sticky="ew")
         else:
             self._populate_dynamic_qualities(meta)
+            self._populate_dynamic_subtitles(meta)
 
     def _on_analysis_error(self, seq: int, error: str) -> None:
         if seq != self._analyze_seq:
@@ -441,16 +484,33 @@ class DownloadView(ctk.CTkScrollableFrame):
         if self.quality_var.get() not in qmap:
             self.quality_var.set("Mejor")
 
+    def _populate_dynamic_subtitles(self, meta: VideoMetadata) -> None:
+        if not meta.subtitles:
+            self.sub_lang_combo.configure(values=["es", "en", "pt", "fr"])
+            return
+        preferred = ["es", "en", "pt", "fr"]
+        ordered = [lang for lang in preferred if lang in meta.subtitles] + [
+            lang for lang in meta.subtitles if lang not in preferred
+        ]
+        self.sub_lang_combo.configure(values=ordered)
+        if self.sub_lang_var.get() not in ordered:
+            self.sub_lang_var.set(ordered[0])
+
     def _on_media_type_change(self, selection: str) -> None:
         if selection == "Audio":
             self.format_combo.configure(values=list(AUDIO_FORMATS))
             if self.format_var.get() not in AUDIO_FORMATS:
                 self.format_var.set("mp3")
-            self.quality_combo.configure(state="disabled")
+            self.quality_label.configure(text="Calidad de audio (kbps)")
+            self.quality_combo.grid_forget()
+            self.audio_quality_combo.grid(row=1, column=2, padx=(8, 14), pady=(0, 12), sticky="ew")
         else:
             self.format_combo.configure(values=list(VIDEO_FORMATS))
             if self.format_var.get() not in VIDEO_FORMATS:
                 self.format_var.set("mp4")
+            self.quality_label.configure(text="Calidad de video")
+            self.audio_quality_combo.grid_forget()
+            self.quality_combo.grid(row=1, column=2, padx=(8, 14), pady=(0, 12), sticky="ew")
             self.quality_combo.configure(state="readonly")
 
     def _on_subtitles_toggle(self) -> None:
@@ -480,6 +540,9 @@ class DownloadView(ctk.CTkScrollableFrame):
             download_subtitles=self.subtitles_var.get(),
             subtitle_lang=self.sub_lang_var.get(),
             speed_limit_kbps=settings.speed_limit_kbps,
+            audio_quality=self.audio_quality_var.get(),
+            collision_policy=settings.collision_policy,
+            sponsorblock_remove=self.sponsorblock_var.get(),
         )
 
     def _open_playlist_modal(self) -> None:
@@ -507,6 +570,10 @@ class DownloadView(ctk.CTkScrollableFrame):
 
         if self._current_meta and self._current_meta.url == url and self._current_meta.is_playlist:
             self._open_playlist_modal()
+            return
+
+        if self.queue_manager.has_active_url(url):
+            self._set_feedback("Esta URL ya está en la cola activa o pendiente.", error=True)
             return
 
         req = self._build_request()
