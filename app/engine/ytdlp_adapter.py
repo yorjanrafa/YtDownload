@@ -196,6 +196,9 @@ def build_ydl_opts(
     if request.speed_limit_kbps and request.speed_limit_kbps > 0:
         opts["ratelimit"] = int(request.speed_limit_kbps) * 1024
 
+    if request.http_headers:
+        opts["http_headers"] = dict(request.http_headers)
+
     if progress_hook is not None:
         opts["progress_hooks"] = [progress_hook]
     if postprocessor_hook is not None:

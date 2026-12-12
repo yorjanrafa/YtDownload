@@ -6,10 +6,11 @@ import subprocess
 import sys
 import threading
 from tkinter import filedialog
-from typing import Callable
+from typing import Callable, Optional
 
 import customtkinter as ctk
 
+from app.bridge.installer import build_firefox_extension, install_native_hosts
 from app.config import (
     AUDIO_FORMATS,
     MAX_CONCURRENT_OPTIONS,
@@ -31,10 +32,12 @@ class SettingsView(ctk.CTkScrollableFrame):
         master,
         settings: AppSettings,
         on_save: Callable[[AppSettings], None],
+        bridge_port: Optional[int] = None,
     ) -> None:
         super().__init__(master, fg_color="transparent")
         self._settings = settings
         self._on_save = on_save
+        self._bridge_port = bridge_port
 
         self.grid_columnconfigure(0, weight=1)
         self._build_ui()
@@ -206,6 +209,19 @@ class SettingsView(ctk.CTkScrollableFrame):
             anchor="w",
         ).grid(row=0, column=0, sticky="w")
 
+        self.install_host_btn = ctk.CTkButton(
+            diag_hdr,
+            text="Registrar navegadores",
+            width=162,
+            height=30,
+            fg_color=theme.BTN_SECONDARY,
+            hover_color=theme.BTN_SECONDARY_HOVER,
+            text_color=theme.TEXT_PRIMARY,
+            font=theme.font_small(bold=True),
+            command=self._install_browser_hosts,
+        )
+        self.install_host_btn.grid(row=0, column=1, padx=(0, 8), sticky="e")
+
         self.update_ytdlp_btn = ctk.CTkButton(
             diag_hdr,
             text="Actualizar yt-dlp",
@@ -217,7 +233,7 @@ class SettingsView(ctk.CTkScrollableFrame):
             font=theme.font_small(bold=True),
             command=self._upgrade_ytdlp,
         )
-        self.update_ytdlp_btn.grid(row=0, column=1, sticky="e")
+        self.update_ytdlp_btn.grid(row=0, column=2, sticky="e")
 
         self.diag_label = ctk.CTkLabel(
             diag_card,
@@ -266,7 +282,22 @@ class SettingsView(ctk.CTkScrollableFrame):
             mark = "OK" if info["available"] else "NO ENCONTRADO"
             ver = info["version"] or "—"
             lines.append(f"{name:<10} [{mark}]  {ver}")
+        if self._bridge_port:
+            lines.append(f"{'bridge':<10} [OK]  http://127.0.0.1:{self._bridge_port}")
+        else:
+            lines.append(f"{'bridge':<10} [INACTIVO]  —")
         self.diag_label.configure(text="\n".join(lines))
+
+    def _install_browser_hosts(self) -> None:
+        try:
+            installed = install_native_hosts()
+            ff_dir = build_firefox_extension()
+            names = ", ".join(name for name, _ in installed) or "ninguno detectado"
+            self.saved_label.configure(
+                text=f"Native Host registrado en: {names}. Firefox generado en {ff_dir.name}/."
+            )
+        except Exception as exc:
+            self.saved_label.configure(text=f"Error al registrar navegadores: {exc}")
 
     def _upgrade_ytdlp(self) -> None:
         self.update_ytdlp_btn.configure(state="disabled", text="Actualizando...")

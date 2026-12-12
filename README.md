@@ -1,6 +1,6 @@
 # YtDownload Pro
-ESTE PROYECTO HA SIDO REALIZADO NETAMENTE CON FINES EDUCATIVOS, NO HACER USO DE FORMA INAPROPIADA, NI PRETENDEMOS LUCRAR O INFIRGIR NORMAS DE LAS PLATAFORMAS.
-Aplicación de escritorio en Python (`CustomTkinter` + `Pillow` + `yt-dlp`) para descargar video y audio de plataformas con aceleración multi-segmento, cola concurrente e historial persistente.
+
+Aplicación de escritorio en Python (`CustomTkinter` + `Pillow` + `yt-dlp`) para descargar video y audio de YouTube con aceleración multi-segmento, cola concurrente e historial persistente.
 
 ## Características
 
@@ -12,7 +12,7 @@ Aplicación de escritorio en Python (`CustomTkinter` + `Pillow` + `yt-dlp`) para
 
 ## Requisitos e Instalación
 
-Requiere Python 3.11+ (con `tkinter`), `ffmpeg` y `node` (opcional pero recomendado para formatos HD/4K ).
+Requiere Python 3.11+ (con `tkinter`), `ffmpeg` y `node` (opcional pero recomendado para formatos HD/4K de YouTube).
 
 ```bash
 python3 -m venv .venv
@@ -28,4 +28,19 @@ pip install -r requirements.txt
 
 # Ejecutar la suite de pruebas
 .venv/bin/python -m pytest -v
+node --test tests/test_extension_rules.mjs
 ```
+
+## Extensión de Navegador (estilo XDM)
+
+La extensión detecta videos y música en reproducción (YouTube, Twitch, SoundCloud, flujos MP4/MP3/HLS `.m3u8` / DASH `.mpd`) mediante inspección de red y DOM, muestra un botón flotante discreto sobre el reproductor y envía descargas a **YtDownload Pro** por API local (`127.0.0.1:45871`) o Native Messaging (abriendo la app automáticamente si está cerrada).
+
+### Registrar puente nativo (ya configurado automáticamente o ejecutable manual)
+```bash
+.venv/bin/python scripts/install_extension_host.py
+```
+
+### Cargar la extensión
+- **Google Chrome / Brave / Vivaldi**: abre `chrome://extensions` (o `brave://extensions` / `vivaldi://extensions`), activa **Modo de desarrollador** -> **Cargar descomprimida** y selecciona la carpeta `extension/`.
+- **Mozilla Firefox**: abre `about:debugging#/runtime/this-firefox` -> **Cargar complemento temporal...** y selecciona `extension-firefox/manifest.json`.
+

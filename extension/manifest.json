@@ -1,0 +1,42 @@
+{
+  "manifest_version": 3,
+  "name": "YtDownload Pro — Media Detector",
+  "version": "1.0.0",
+  "description": "Detecta videos y música en reproducción estilo XDM y los envía acelerados a YtDownload Pro.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnxWrqZDRv++ocL003oKxKOqYNdpVAodb3Z+bno0QOWNceaRyoUhTCtNYZJm5CYrZHimPulSlnUhV+qwY1NfgUwA5q5Mt2gnreSDtv7Nl9bSP9pgaHZ4+NvPMrtGuSo1A+R5cziWTLSAhqYkcjTLXaVKz06KK8q555Oa+qRY52CGVFVV1yrbHgOh9Uc/mXGPmyCPS+3EBmTPOXYfgQ10qxaMbwGlv835s2vm28mrzyJofL22+y7IaTxeCScWihRPDUCRLd77B1+3c+BXE/ldJQYGhd1SjIiKENVMh7+Jcw4xk6h6/5PDcy2Y2VCt9XbpolrKdyt1YYuk5o/+WpA471wIDAQAB",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "permissions": [
+    "webRequest",
+    "tabs",
+    "storage",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "<all_urls>",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background/service-worker.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "YtDownload Pro",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content/detector.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

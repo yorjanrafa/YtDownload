@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>YtDownload Pro</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand">
+      <img src="../icons/icon-48.png" alt="" width="22" height="22">
+      <h1>YtDownload Pro</h1>
+    </div>
+    <div class="header-controls">
+      <span id="bridge-pill" class="bridge-pill" title="Estado de conexión con la aplicación de escritorio">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="bridge-text">Conectando...</span>
+      </span>
+    </div>
+  </header>
+
+  <main class="main-content">
+    <section aria-labelledby="detected-heading" class="section-block">
+      <div class="section-header">
+        <h2 id="detected-heading">Medios detectados</h2>
+        <div class="section-actions">
+          <button type="button" id="detect-page-btn" class="btn-ghost" title="Usar el enlace de esta pestaña">
+            + Esta página
+          </button>
+          <button type="button" id="clear-list-btn" class="btn-ghost" title="Limpiar lista detectada">
+            Limpiar
+          </button>
+        </div>
+      </div>
+
+      <ul id="media-list" class="media-list" aria-live="polite"></ul>
+
+      <div id="empty-state" class="empty-state" hidden>
+        <p>No se detectó video o música reproduciéndose todavía.</p>
+        <p class="empty-hint">Inicia la reproducción en la página o pulsa <strong>+ Esta página</strong> para enviarla directo.</p>
+      </div>
+    </section>
+
+    <section aria-labelledby="options-heading" class="section-block">
+      <h2 id="options-heading" class="visually-hidden">Opciones de descarga</h2>
+      <form id="download-form" class="download-form">
+        <div class="selected-banner" id="selected-banner">
+          <span id="selected-label">Ningún medio seleccionado</span>
+        </div>
+
+        <fieldset class="type-group">
+          <legend>Tipo de descarga</legend>
+          <div class="segmented">
+            <input type="radio" id="type-video" name="mediaType" value="video" checked>
+            <label for="type-video">Video</label>
+            <input type="radio" id="type-audio" name="mediaType" value="audio">
+            <label for="type-audio">Audio</label>
+          </div>
+        </fieldset>
+
+        <div class="grid-3">
+          <div class="field">
+            <label for="format-select">Formato</label>
+            <select id="format-select" name="outputFormat"></select>
+          </div>
+          <div class="field">
+            <label for="quality-select">Calidad</label>
+            <select id="quality-select" name="quality">
+              <option value="Mejor">Mejor</option>
+              <option value="2160p">2160p (4K)</option>
+              <option value="1440p">1440p (2K)</option>
+              <option value="1080p">1080p</option>
+              <option value="720p">720p</option>
+              <option value="480p">480p</option>
+              <option value="360p">360p</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="segments-select">Segmentos</label>
+            <select id="segments-select" name="segments">
+              <option value="1">1 seg</option>
+              <option value="2">2 seg</option>
+              <option value="4" selected>4 seg</option>
+              <option value="8">8 seg</option>
+              <option value="16">16 seg</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="pref-row">
+          <input type="checkbox" id="floating-toggle" name="floatingToggle">
+          <label for="floating-toggle">Mostrar botón flotante sobre reproductores</label>
+        </div>
+
+        <button type="submit" id="enqueue-btn" class="btn-primary">
+          Enviar a YtDownload Pro
+        </button>
+
+        <div id="status-msg" class="status-msg" role="status" aria-live="polite"></div>
+      </form>
+    </section>
+  </main>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

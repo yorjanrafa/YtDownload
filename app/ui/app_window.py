@@ -6,6 +6,7 @@ from typing import Optional
 
 import customtkinter as ctk
 
+from app.bridge.local_server import LocalBridgeServer
 from app.config import APP_NAME, ensure_runtime_dirs
 from app.engine.queue_manager import QueueManager
 from app.models import AppSettings, DownloadJob
@@ -45,6 +46,16 @@ class AppWindow(ctk.CTk):
             max_concurrent=self.settings.max_concurrent_downloads,
             desktop_notifications=self.settings.desktop_notifications,
         )
+
+        self.bridge_server = LocalBridgeServer(
+            queue_manager=self.queue_manager,
+            get_settings=lambda: self.settings,
+            on_focus=self._bring_to_front,
+        )
+        try:
+            self.bridge_port: Optional[int] = self.bridge_server.start()
+        except Exception:
+            self.bridge_port = None
 
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
@@ -187,6 +198,7 @@ class AppWindow(ctk.CTk):
             container,
             settings=self.settings,
             on_save=self._on_settings_saved,
+            bridge_port=self.bridge_port,
         )
 
         self._views = {
@@ -272,7 +284,26 @@ class AppWindow(ctk.CTk):
         ctk.set_appearance_mode(new_settings.theme_mode)
         self.after(50, self.queue_view.redraw_theme)
 
+    def _bring_to_front(self) -> None:
+        def _raise():
+            try:
+                self.deiconify()
+                self.lift()
+                self.focus_force()
+            except Exception:
+                pass
+
+        try:
+            if self.winfo_exists():
+                self.after(0, _raise)
+        except Exception:
+            pass
+
     def _on_close(self) -> None:
+        try:
+            self.bridge_server.stop()
+        except Exception:
+            pass
         try:
             self.queue_manager.shutdown()
         finally:

@@ -106,6 +106,7 @@ class DownloadRequest:
     download_subtitles: bool = False
     subtitle_lang: str = "es"
     speed_limit_kbps: int = 0
+    http_headers: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
